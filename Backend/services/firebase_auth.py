@@ -1,17 +1,22 @@
 """
-Firebase Admin SDK token verification, RBAC, and ownership authorization helpers.
+Firebase Admin SDK token verification, 5-role RBAC, hierarchy, and ownership helpers.
 
-Canonical roles (stored in the `roles` lookup table):
-- ADMIN          : System administration, staff role assignment, final oversight
-- CLAIMS_OFFICER : Claim assignment, review queue, status updates & human decisions
-- VERIFIER       : OCR / AI verification flag review
+Canonical five roles (stored in the `roles` lookup table):
+- SUPER_ADMIN    : System-level administration, ADMIN account management, system settings, final decisions
+- ADMIN          : Operational administration, employee/claimant management, master data, claim assignment, final decisions
+- CLAIMS_OFFICER : Assigned claim review, document requests, recommendation submission (NO final decisions)
+- VERIFIER       : Assigned verification task inspection & verification submission (NO final decisions)
 - CLAIMANT       : Policyholder or eligible nominee self-service claim tracking
 
 Security rules:
 - Never create fake Firebase credentials or bypass token verification.
-- Never auto-promote the first registered user to ADMIN.
+- Never auto-promote the first registered user to ADMIN or SUPER_ADMIN.
 - Public registration always assigns CLAIMANT.
-- CLAIMANT access/submission requires ownership as the policyholder or eligible nominee.
+- Default-deny authorization: unknown or missing roles always receive HTTP 403.
+- Final decisions (APPROVED, REJECTED, SETTLED) require SUPER_ADMIN or ADMIN only.
+- CLAIMS_OFFICER and VERIFIER are strictly scoped to their assigned claims.
+- ADMIN cannot create, promote, demote, deactivate, or modify SUPER_ADMIN or peer ADMIN accounts.
+- No HTTP endpoint may ever create or promote an account to SUPER_ADMIN (CLI bootstrap only).
 - If Firebase credentials are missing, protected endpoints fail closed with HTTP 503.
 """
 
@@ -36,16 +41,38 @@ from models import Claim, Nominee, Policy, Policyholder, Role, User
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(dotenv_path=BACKEND_DIR / ".env")
 
+ROLE_SUPER_ADMIN = "SUPER_ADMIN"
 ROLE_ADMIN = "ADMIN"
 ROLE_CLAIMS_OFFICER = "CLAIMS_OFFICER"
 ROLE_VERIFIER = "VERIFIER"
 ROLE_CLAIMANT = "CLAIMANT"
 
-VALID_ROLES = (ROLE_ADMIN, ROLE_CLAIMS_OFFICER, ROLE_VERIFIER, ROLE_CLAIMANT)
-STAFF_ROLES = (ROLE_ADMIN, ROLE_CLAIMS_OFFICER, ROLE_VERIFIER)
-DECISION_ROLES = (ROLE_ADMIN, ROLE_CLAIMS_OFFICER)
-ASSIGNMENT_ROLES = (ROLE_ADMIN, ROLE_CLAIMS_OFFICER)
-VERIFICATION_ROLES = (ROLE_ADMIN, ROLE_CLAIMS_OFFICER, ROLE_VERIFIER)
+VALID_ROLES = (
+    ROLE_SUPER_ADMIN,
+    ROLE_ADMIN,
+    ROLE_CLAIMS_OFFICER,
+    ROLE_VERIFIER,
+    ROLE_CLAIMANT,
+)
+ADMIN_ROLES = (ROLE_SUPER_ADMIN, ROLE_ADMIN)
+STAFF_ROLES = (ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_CLAIMS_OFFICER, ROLE_VERIFIER)
+EMPLOYEE_ROLES = (ROLE_CLAIMS_OFFICER, ROLE_VERIFIER)
+# Only SUPER_ADMIN and ADMIN may make final claim decisions (APPROVED, REJECTED, SETTLED).
+DECISION_ROLES = (ROLE_SUPER_ADMIN, ROLE_ADMIN)
+ASSIGNMENT_ROLES = (ROLE_SUPER_ADMIN, ROLE_ADMIN)
+MASTER_DATA_WRITE_ROLES = (ROLE_SUPER_ADMIN, ROLE_ADMIN)
+VERIFICATION_ROLES = (ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_CLAIMS_OFFICER, ROLE_VERIFIER)
+CLAIM_CREATE_ROLES = (ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_CLAIMANT)
+
+# Roles that an ADMIN is permitted to create/assign/manage (never SUPER_ADMIN or ADMIN).
+ADMIN_MANAGEABLE_ROLES = (ROLE_CLAIMS_OFFICER, ROLE_VERIFIER, ROLE_CLAIMANT)
+# Roles that a SUPER_ADMIN is permitted to create/assign via HTTP API (SUPER_ADMIN is CLI-only).
+SUPER_ADMIN_API_MANAGEABLE_ROLES = (
+    ROLE_ADMIN,
+    ROLE_CLAIMS_OFFICER,
+    ROLE_VERIFIER,
+    ROLE_CLAIMANT,
+)
 
 # Reads "Authorization: Bearer <token>" without raising an opaque default error.
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -101,9 +128,9 @@ def initialize_firebase() -> firebase_admin.App:
 
 
 def verify_firebase_token(id_token: str) -> dict[str, Any]:
-    """Verify a Firebase ID token and return decoded claims."""
+    """Verify a Firebase ID token (including revocation check) and return decoded claims."""
     initialize_firebase()
-    return fb_auth.verify_id_token(id_token)
+    return fb_auth.verify_id_token(id_token, check_revoked=True)
 
 
 def create_firebase_user(
@@ -138,6 +165,14 @@ def delete_firebase_user(uid: str) -> None:
     """Delete a Firebase Auth user (used only for rollback on partial creation failure)."""
     initialize_firebase()
     fb_auth.delete_user(uid)
+
+
+def set_firebase_user_disabled(uid: str, *, disabled: bool) -> None:
+    """Enable/disable a Firebase Auth user and revoke refresh tokens when disabling."""
+    initialize_firebase()
+    fb_auth.update_user(uid, disabled=disabled)
+    if disabled:
+        fb_auth.revoke_refresh_tokens(uid)
 
 
 def get_firebase_claims(
@@ -228,6 +263,12 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This user account is inactive. Contact an administrator.",
         )
+    # Default-deny if DB role is missing or unrecognized.
+    if user.role_code not in VALID_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account role is invalid or unassigned. Access denied.",
+        )
     return user
 
 
@@ -238,7 +279,7 @@ def require_roles(*allowed_roles: str) -> Callable[..., User]:
         raise ValueError(f"Unsupported role(s) in require_roles: {invalid}")
 
     def _check_role(current_user: User = Depends(get_current_user)) -> User:
-        if current_user.role_code not in allowed_roles:
+        if current_user.role_code not in VALID_ROLES or current_user.role_code not in allowed_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=(
@@ -252,7 +293,12 @@ def require_roles(*allowed_roles: str) -> Callable[..., User]:
 
 
 # Reusable RBAC dependencies
-require_admin = require_roles(ROLE_ADMIN)
+require_super_admin = require_roles(ROLE_SUPER_ADMIN)
+require_admin_or_super_admin = require_roles(*ADMIN_ROLES)
+# Kept for compatibility across existing callers; hierarchy checks distinguish ADMIN vs SUPER_ADMIN.
+require_admin = require_admin_or_super_admin
+require_master_data_writer = require_roles(*MASTER_DATA_WRITE_ROLES)
+require_claim_creator = require_roles(*CLAIM_CREATE_ROLES)
 require_claims_officer = require_roles(ROLE_CLAIMS_OFFICER)
 require_verifier = require_roles(ROLE_VERIFIER)
 require_claimant = require_roles(ROLE_CLAIMANT)
@@ -264,7 +310,80 @@ require_any_user = require_roles(*VALID_ROLES)
 
 
 # ---------------------------------------------------------------------------
-# Policyholder & Nominee ownership checks (enforced server-side)
+# Administrative role-hierarchy enforcement (server-side only)
+# ---------------------------------------------------------------------------
+def get_manageable_role_codes(actor: User) -> tuple[str, ...]:
+    """Return role codes the actor may create or assign via HTTP APIs."""
+    if actor.role_code == ROLE_SUPER_ADMIN:
+        return SUPER_ADMIN_API_MANAGEABLE_ROLES
+    if actor.role_code == ROLE_ADMIN:
+        return ADMIN_MANAGEABLE_ROLES
+    return ()
+
+
+def assert_can_manage_user(
+    actor: User,
+    *,
+    target_role_code: str | None = None,
+    existing_target: User | None = None,
+    action: str = "manage",
+) -> None:
+    """
+    Enforce the approved five-role administrative hierarchy on every user-management API.
+
+    Rules:
+    - Only SUPER_ADMIN and ADMIN may manage users.
+    - No HTTP API may create, promote to, demote, or deactivate SUPER_ADMIN accounts.
+    - ADMIN may ONLY manage CLAIMS_OFFICER, VERIFIER, and CLAIMANT.
+      ADMIN cannot touch SUPER_ADMIN or peer ADMIN accounts.
+    - SUPER_ADMIN may create/view/update/activate/deactivate ADMIN and operational accounts.
+    """
+    if actor.role_code not in ADMIN_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied. Administrative privileges are required.",
+        )
+
+    manageable = get_manageable_role_codes(actor)
+
+    if existing_target is not None:
+        existing_role = existing_target.role_code
+        if existing_role == ROLE_SUPER_ADMIN and action in ("create", "update_role", "update_status"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="SUPER_ADMIN accounts cannot be modified or deactivated through this API.",
+            )
+        if existing_role not in manageable and existing_target.id != actor.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Access denied. Role '{actor.role_code}' cannot {action} "
+                    f"an account with role '{existing_role}'."
+                ),
+            )
+
+    if target_role_code is not None:
+        normalized = target_role_code.strip().upper()
+        if normalized == ROLE_SUPER_ADMIN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "SUPER_ADMIN privileges cannot be granted through HTTP APIs. "
+                    "Use the authorized CLI bootstrap procedure."
+                ),
+            )
+        if normalized not in manageable:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Access denied. Role '{actor.role_code}' cannot assign "
+                    f"role '{normalized}'."
+                ),
+            )
+
+
+# ---------------------------------------------------------------------------
+# Policyholder, Nominee & Assignment ownership checks (enforced server-side)
 # ---------------------------------------------------------------------------
 def resolve_claim_submission_ownership(
     db: Session,
@@ -277,6 +396,10 @@ def resolve_claim_submission_ownership(
 
     Rules:
     - Policy must exist.
+    - For SUPER_ADMIN / ADMIN:
+        Policy exists and any requested_nominee_id must belong to this policy.
+    - For CLAIMS_OFFICER / VERIFIER:
+        Not permitted to create claims directly (HTTP 403).
     - For CLAIMANT users:
         1. If the linked policyholder has policyholders.user_id == current_user.id, allow.
            If requested_nominee_id is provided, confirm it belongs to this policy.
@@ -284,9 +407,13 @@ def resolve_claim_submission_ownership(
            nominees.user_id == current_user.id. If found, bind claims.nominee_id to THAT
            nominee's record (rejecting any mismatched requested_nominee_id).
         3. Otherwise raise HTTP 403.
-    - For STAFF users (ADMIN, CLAIMS_OFFICER, VERIFIER):
-        Policy exists and any requested_nominee_id must belong to this policy.
     """
+    if current_user.role_code not in CLAIM_CREATE_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{current_user.role_code}' is not permitted to create claims.",
+        )
+
     policy = db.query(Policy).filter(Policy.id == policy_id).first()
     if policy is None:
         raise HTTPException(
@@ -294,7 +421,7 @@ def resolve_claim_submission_ownership(
             detail="Policy not found.",
         )
 
-    if current_user.role_code in STAFF_ROLES:
+    if current_user.role_code in ADMIN_ROLES:
         if requested_nominee_id is not None:
             nominee = (
                 db.query(Nominee)
@@ -379,34 +506,54 @@ def ensure_claim_access(
     """
     Ensure the authenticated user is allowed to view/interact with a claim.
 
-    - Staff roles (ADMIN, CLAIMS_OFFICER, VERIFIER) are permitted.
+    - SUPER_ADMIN and ADMIN: full access to all claims.
+    - CLAIMS_OFFICER: strictly claims where assigned_officer_id == current_user.id.
+    - VERIFIER: strictly claims where assigned_verifier_id == current_user.id.
     - CLAIMANT must be:
         1. the policy's linked policyholder (policyholders.user_id == current_user.id), OR
         2. the specific eligible nominee bound to claim.nominee_id, OR
         3. an eligible nominee on claim.policy_id who submitted the claim themselves
            when claim.nominee_id is NULL.
-      One nominee on a shared policy can NEVER access another nominee's claim.
+    - Default-deny for any other/unknown role.
     """
-    if current_user.role_code in STAFF_ROLES:
+    role = current_user.role_code
+    if role in ADMIN_ROLES:
         return
 
-    policyholder = (
-        db.query(Policyholder).filter(Policyholder.id == claim.policyholder_id).first()
-    )
-    if policyholder is not None and policyholder.user_id == current_user.id:
-        return
+    if role == ROLE_CLAIMS_OFFICER:
+        if claim.assigned_officer_id == current_user.id:
+            return
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied. This claim is not assigned to you.",
+        )
 
-    eligible_nominees = (
-        db.query(Nominee)
-        .filter(Nominee.policy_id == claim.policy_id, Nominee.user_id == current_user.id)
-        .all()
-    )
-    if eligible_nominees:
-        eligible_ids = {n.id for n in eligible_nominees}
-        if claim.nominee_id in eligible_ids:
+    if role == ROLE_VERIFIER:
+        if claim.assigned_verifier_id == current_user.id:
             return
-        if claim.nominee_id is None and claim.claimant_user_id == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied. This verification task is not assigned to you.",
+        )
+
+    if role == ROLE_CLAIMANT:
+        policyholder = (
+            db.query(Policyholder).filter(Policyholder.id == claim.policyholder_id).first()
+        )
+        if policyholder is not None and policyholder.user_id == current_user.id:
             return
+
+        eligible_nominees = (
+            db.query(Nominee)
+            .filter(Nominee.policy_id == claim.policy_id, Nominee.user_id == current_user.id)
+            .all()
+        )
+        if eligible_nominees:
+            eligible_ids = {n.id for n in eligible_nominees}
+            if claim.nominee_id in eligible_ids:
+                return
+            if claim.nominee_id is None and claim.claimant_user_id == current_user.id:
+                return
 
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,

@@ -28,7 +28,12 @@ from models import (
     Policyholder,
     User,
 )
-from services.firebase_auth import STAFF_ROLES
+from services.firebase_auth import (
+    ADMIN_ROLES,
+    ROLE_CLAIMANT,
+    ROLE_CLAIMS_OFFICER,
+    ROLE_VERIFIER,
+)
 
 
 def generate_claim_number(db: Session, when: datetime | None = None) -> str:
@@ -74,7 +79,23 @@ def get_claim_by_identifier(db: Session, claim_identifier: str | int) -> Claim:
 
 
 def get_accessible_policy_ids(db: Session, current_user: User) -> list[int]:
-    """Return policy IDs a CLAIMANT user is authorized to view (as policyholder or nominee)."""
+    """
+    Return policy IDs a non-admin user is authorized to view:
+    - CLAIMANT: policies where linked as policyholder or eligible nominee.
+    - CLAIMS_OFFICER / VERIFIER: policies linked to their assigned claims.
+    - Unknown role: empty list (default-deny).
+    """
+    role = current_user.role_code
+    if role in (ROLE_CLAIMS_OFFICER, ROLE_VERIFIER):
+        claim_ids = get_accessible_claim_ids(db, current_user)
+        if not claim_ids:
+            return []
+        rows = db.query(Claim.policy_id).filter(Claim.id.in_(claim_ids)).all()
+        return sorted({r[0] for r in rows})
+
+    if role != ROLE_CLAIMANT:
+        return []
+
     policy_ids: set[int] = set()
 
     ph = db.query(Policyholder).filter(Policyholder.user_id == current_user.id).first()
@@ -89,15 +110,30 @@ def get_accessible_policy_ids(db: Session, current_user: User) -> list[int]:
 
 def get_accessible_claim_ids(db: Session, current_user: User) -> list[int]:
     """
-    Return claim IDs a CLAIMANT user is strictly authorized to access.
+    Return claim IDs a non-admin user is strictly authorized to access.
 
     Rules (matching ensure_claim_access):
-    - Linked policyholder (policyholders.user_id == current_user.id): claims on their policies.
-    - Eligible nominee (nominees.user_id == current_user.id):
-        * claims bound to THAT nominee record (claims.nominee_id == nominee.id), OR
-        * un-bound claims (claims.nominee_id IS NULL) submitted by current_user themselves.
-    A nominee CANNOT access another nominee's claim even on the same policy.
+    - CLAIMS_OFFICER: claims where assigned_officer_id == current_user.id.
+    - VERIFIER: claims where assigned_verifier_id == current_user.id.
+    - CLAIMANT:
+        * Linked policyholder (policyholders.user_id == current_user.id): claims on their policies.
+        * Eligible nominee (nominees.user_id == current_user.id):
+            - claims bound to THAT nominee record (claims.nominee_id == nominee.id), OR
+            - un-bound claims (claims.nominee_id IS NULL) submitted by current_user themselves.
+    - Unknown role: empty list (default-deny).
     """
+    role = current_user.role_code
+    if role == ROLE_CLAIMS_OFFICER:
+        rows = db.query(Claim.id).filter(Claim.assigned_officer_id == current_user.id).all()
+        return sorted({r[0] for r in rows})
+
+    if role == ROLE_VERIFIER:
+        rows = db.query(Claim.id).filter(Claim.assigned_verifier_id == current_user.id).all()
+        return sorted({r[0] for r in rows})
+
+    if role != ROLE_CLAIMANT:
+        return []
+
     claim_ids: set[int] = set()
 
     ph = db.query(Policyholder).filter(Policyholder.user_id == current_user.id).first()
@@ -130,8 +166,8 @@ def get_accessible_claim_ids(db: Session, current_user: User) -> list[int]:
 
 
 def ensure_policy_access(db: Session, current_user: User, policy: Policy) -> None:
-    """Allow staff or the linked policyholder / eligible nominee for a policy."""
-    if current_user.role_code in STAFF_ROLES:
+    """Allow SUPER_ADMIN/ADMIN, or scoped claimant/officer/verifier for a policy."""
+    if current_user.role_code in ADMIN_ROLES:
         return
     if policy.id not in get_accessible_policy_ids(db, current_user):
         raise HTTPException(
@@ -225,23 +261,65 @@ def compute_claim_completeness(db: Session, claim: Claim) -> dict[str, Any]:
     }
 
 
-def validate_nominee_share_total(
-    db: Session,
-    policy_id: int,
-    new_share: Decimal,
-    *,
-    exclude_nominee_id: int | None = None,
-) -> Decimal:
-    """
-    Lock the parent policy row and verify SUM(share_percentage) <= 100.00%.
-    Prevents race conditions when two nominees are added/edited concurrently.
-    """
+def lock_policy_for_nominee_mutation(db: Session, policy_id: int) -> Policy:
+    """Lock the parent policy row (SELECT ... FOR UPDATE) for nominee validation."""
     policy = db.query(Policy).filter(Policy.id == policy_id).with_for_update().first()
     if policy is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Policy not found.",
         )
+    return policy
+
+
+def validate_single_primary_nominee(
+    db: Session,
+    policy_id: int,
+    *,
+    exclude_nominee_id: int | None = None,
+    policy_locked: bool = False,
+) -> None:
+    """
+    Enforce at most one primary nominee per policy without silently replacing any existing one.
+
+    Assumes caller holds a transaction; locks the parent policy row if `policy_locked` is False.
+    Raises HTTP 409 Conflict when another primary nominee already exists for the policy.
+    """
+    if not policy_locked:
+        lock_policy_for_nominee_mutation(db, policy_id)
+
+    query = db.query(Nominee).filter(
+        Nominee.policy_id == policy_id,
+        Nominee.is_primary.is_(True),
+    )
+    if exclude_nominee_id is not None:
+        query = query.filter(Nominee.id != exclude_nominee_id)
+
+    existing_primary = query.first()
+    if existing_primary is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"This policy already has a primary nominee ({existing_primary.full_name}). "
+                "Edit the existing primary nominee first before assigning primary status to another nominee."
+            ),
+        )
+
+
+def validate_nominee_share_total(
+    db: Session,
+    policy_id: int,
+    new_share: Decimal,
+    *,
+    exclude_nominee_id: int | None = None,
+    policy_locked: bool = False,
+) -> Decimal:
+    """
+    Lock the parent policy row and verify SUM(share_percentage) <= 100.00%.
+    Prevents race conditions when two nominees are added/edited concurrently.
+    """
+    if not policy_locked:
+        lock_policy_for_nominee_mutation(db, policy_id)
 
     query = db.query(func.coalesce(func.sum(Nominee.share_percentage), Decimal("0.00"))).filter(
         Nominee.policy_id == policy_id

@@ -11,14 +11,16 @@ Security rules:
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
-from models import User, utc_now
+from models import SystemSetting, User, utc_now
 from schemas import AuthRegisterRequest, UserAuthResponse
+from services.audit import record_audit_event
 from services.firebase_auth import (
     ROLE_CLAIMANT,
     get_current_user,
@@ -27,6 +29,42 @@ from services.firebase_auth import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+logger = logging.getLogger("claimsync.auth")
+
+
+def _is_public_registration_allowed(db: Session) -> bool:
+    """
+    Read `allow_public_registration` from SystemSetting.
+
+    - Missing row: safe default True (preserves default onboarding behavior).
+    - Boolean row: returns the configured boolean value.
+    - Non-boolean value or DB read failure: fails safely with HTTP 503.
+    """
+    try:
+        setting = (
+            db.query(SystemSetting)
+            .filter(SystemSetting.key == "allow_public_registration")
+            .first()
+        )
+    except Exception as exc:
+        logger.warning("Failed to read allow_public_registration setting: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Registration settings could not be verified. Please try again later.",
+        ) from exc
+
+    if setting is None:
+        return True
+    if not isinstance(setting.value, bool):
+        logger.warning(
+            "Invalid type for allow_public_registration setting: %s",
+            type(setting.value).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Registration settings are misconfigured. Contact an administrator.",
+        )
+    return setting.value
 
 
 def _build_full_name(first_name: str, last_name: str, fallback: str) -> str:
@@ -42,6 +80,7 @@ def _build_full_name(first_name: str, last_name: str, fallback: str) -> str:
 def register_or_sync_user(
     payload: AuthRegisterRequest,
     response: Response,
+    request: Request,
     claims: dict[str, Any] = Depends(get_firebase_claims),
     db: Session = Depends(get_db),
 ) -> User:
@@ -71,6 +110,11 @@ def register_or_sync_user(
         .first()
     )
     if existing_user is not None:
+        if not existing_user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This user account is inactive. Contact an administrator.",
+            )
         if payload.first_name and not existing_user.first_name:
             existing_user.first_name = payload.first_name
         if payload.last_name and not existing_user.last_name:
@@ -87,6 +131,27 @@ def register_or_sync_user(
         db.refresh(existing_user)
         response.status_code = status.HTTP_200_OK
         return existing_user
+
+    # Enforce persistent `allow_public_registration` setting strictly for NEW accounts.
+    if not _is_public_registration_allowed(db):
+        try:
+            record_audit_event(
+                db,
+                event_type="REGISTRATION_BLOCKED",
+                target_type="user",
+                target_id=None,
+                actor_user_id=None,
+                actor_role=None,
+                metadata={"email": email, "reason": "public_registration_disabled"},
+                request=request,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration is currently disabled by the system administrator.",
+        )
 
     # Guard against two different Firebase accounts claiming the same email.
     email_owner = db.query(User).filter(User.email == email).first()
@@ -132,6 +197,16 @@ def register_or_sync_user(
         updated_at=now,
     )
     db.add(new_user)
+    db.flush()
+    record_audit_event(
+        db,
+        event_type="USER_REGISTERED",
+        target_type="user",
+        target_id=new_user.id,
+        actor=new_user,
+        metadata={"email": email, "role_code": ROLE_CLAIMANT},
+        request=request,
+    )
     db.commit()
     db.refresh(new_user)
     response.status_code = status.HTTP_201_CREATED
