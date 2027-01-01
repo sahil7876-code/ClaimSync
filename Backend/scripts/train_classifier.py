@@ -10,7 +10,7 @@ Six approved categories:
     3. CLAIM_FORM        (Claim Form)
     4. DEATH_CERTIFICATE (Death Certificate)
     5. MEDICAL_RECORD    (Medical Record)
-    6. NOMINEE_DOCUMENT  (Nominee Document)
+    6. BANK_PROOF        (Bank Proof / Nominee Settlement Mandate)
 
 Transparency note:
     Trained on a curated SYNTHETIC labelled corpus created solely for this MCA
@@ -53,7 +53,7 @@ LABELS = [
     "CLAIM_FORM",
     "DEATH_CERTIFICATE",
     "MEDICAL_RECORD",
-    "NOMINEE_DOCUMENT",
+    "BANK_PROOF",
 ]
 
 # Synthetic labelled text samples (12 varied samples per class = 72 total)
@@ -128,19 +128,19 @@ SYNTHETIC_SAMPLES: dict[str, list[str]] = {
         "diagnostic imaging ct scan report radiologist findings patient name hospital date of examination",
         "certified hospital medical record patient name admission date diagnosis discharge summary doctor",
     ],
-    "NOMINEE_DOCUMENT": [
-        "nominee declaration form beneficiary name relationship to insured share percentage primary nominee policy",
-        "nomination consent letter nominee details full name address phone relationship spouse share 100 percent",
-        "nominee verification affidavit relationship proof beneficiary of life insurance policy share allocation",
-        "change of nominee request form existing nominee new nominee full name relationship percentage share",
+    "BANK_PROOF": [
+        "cancelled cheque bank proof account holder name ifsc code branch account number nominee settlement",
+        "bank passbook first page copy account holder name bank branch ifsc code micr account number",
+        "cancelled cheque leaf payable to nominee account number ifsc code savings account bank verification",
+        "bank account proof statement account holder name branch address ifsc code account number settlement",
         "nominee bank mandate cancelled cheque account holder ifsc code branch account number settlement",
         "passbook copy nominee account holder name bank branch ifsc code micr account number beneficiary",
-        "nominee relationship certificate legal heir confirmation spouse child parent share percentage",
-        "beneficiary nomination schedule policy number primary nominee contingent nominee percentage share",
-        "nominee kyc submission document nominee name relationship id proof last4 bank account ifsc",
-        "authorization letter from nominee claiming settlement proceeds bank account number ifsc branch",
-        "cancelled cheque bank proof account holder name ifsc code account number nominee settlement",
-        "nominee declaration and bank proof beneficiary name relationship to insured share percentage ifsc",
+        "neft rtgs settlement mandate form bank name account holder name account number ifsc code nominee",
+        "bank proof verification document savings account number ifsc code branch micr cancelled cheque",
+        "nominee settlement bank details account holder name bank name account number ifsc code proof",
+        "bank passbook photocopy nominee beneficiary account number ifsc branch verified stamp",
+        "cancelled cheque for insurance claim payout account holder ifsc code bank branch account number",
+        "nominee declaration and bank proof beneficiary name account holder account number ifsc code",
     ],
 }
 

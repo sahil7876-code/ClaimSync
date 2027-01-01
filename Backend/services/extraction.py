@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from utils.pii import mask_id_number_field
+
 # Common regex patterns for Indian insurance & identity documents
 FIELD_PATTERNS: dict[str, list[str]] = {
     "policy_number": [
@@ -30,6 +32,9 @@ FIELD_PATTERNS: dict[str, list[str]] = {
     ],
     "nominee_name": [
         r"(?:nominee(?:\s+name)?|beneficiary(?:\s+name)?)\s*[:\-]?\s*([A-Za-z][A-Za-z\s\.]{2,60})",
+    ],
+    "relationship": [
+        r"(?:relationship(?:\s+(?:with|to)\s+(?:the\s+)?(?:insured|policy\s*holder|deceased))?)\s*[:\-]?\s*([A-Za-z][A-Za-z\s]{2,30})",
     ],
     "full_name": [
         r"(?:full\s+name|name)\s*[:\-]?\s*([A-Za-z][A-Za-z\s\.]{2,60})",
@@ -133,7 +138,7 @@ def normalize_field_value(field_name: str, raw_value: str) -> str:
     if field_name == "ifsc_code":
         return val.upper().replace(" ", "")
     if field_name == "id_number":
-        return val.upper().replace(" ", "")
+        return mask_id_number_field(val.upper())
     return val
 
 
@@ -176,11 +181,14 @@ def extract_fields_from_text(
 
         if raw_match:
             normalized = normalize_field_value(field_name, raw_match)
+            stored_field_value = (
+                mask_id_number_field(raw_match) if field_name == "id_number" else raw_match
+            )
             found_map[field_name] = normalized
             results.append(
                 ExtractedFieldItem(
                     field_name=field_name,
-                    field_value=raw_match,
+                    field_value=stored_field_value,
                     normalized_value=normalized,
                     extraction_method="regex",
                     is_missing=False,

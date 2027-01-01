@@ -13,12 +13,20 @@ Security measures:
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from fastapi import HTTPException, UploadFile, status
+from sqlalchemy.orm import Session
+
+logger = logging.getLogger("claimsync.file_handler")
+MIN_UPLOAD_SIZE_MB = 1
+MAX_ALLOWED_UPLOAD_SIZE_MB = 50
+DEFAULT_UPLOAD_SIZE_MB = 10
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
@@ -60,12 +68,63 @@ def get_processed_dir() -> Path:
     return path.resolve()
 
 
-def get_max_upload_bytes() -> int:
+def _env_default_upload_mb() -> int:
     try:
-        mb = int(os.getenv("MAX_UPLOAD_SIZE_MB", "10").strip() or "10")
+        mb = int(os.getenv("MAX_UPLOAD_SIZE_MB", str(DEFAULT_UPLOAD_SIZE_MB)).strip() or str(DEFAULT_UPLOAD_SIZE_MB))
     except ValueError:
-        mb = 10
-    return max(1, mb) * 1024 * 1024
+        mb = DEFAULT_UPLOAD_SIZE_MB
+    return max(MIN_UPLOAD_SIZE_MB, min(MAX_ALLOWED_UPLOAD_SIZE_MB, mb))
+
+
+def _parse_upload_mb_setting(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        mb = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        mb = int(raw.strip())
+    else:
+        return None
+    if not (MIN_UPLOAD_SIZE_MB <= mb <= MAX_ALLOWED_UPLOAD_SIZE_MB):
+        return None
+    return mb
+
+
+def get_max_upload_bytes(db: Session | None = None) -> int:
+    """
+    Resolve effective max upload size in bytes.
+
+    Reads `SystemSetting(key='max_upload_size_mb')` when `db` is supplied.
+    Rejects booleans, non-integers, or out-of-range values (<1 or >50 MB) and
+    falls back safely to MAX_UPLOAD_SIZE_MB env (default 10 MB) on missing/error.
+    """
+    mb = _env_default_upload_mb()
+    if db is not None:
+        try:
+            from models import SystemSetting
+
+            setting = (
+                db.query(SystemSetting)
+                .filter(SystemSetting.key == "max_upload_size_mb")
+                .first()
+            )
+            if setting is not None:
+                parsed = _parse_upload_mb_setting(setting.value)
+                if parsed is not None:
+                    mb = parsed
+                else:
+                    logger.warning(
+                        "Ignoring invalid max_upload_size_mb setting (%r); using default %d MB.",
+                        setting.value,
+                        mb,
+                    )
+        except Exception as exc:
+            logger.warning(
+                "Could not read max_upload_size_mb setting (%s); using default %d MB.",
+                type(exc).__name__,
+                mb,
+            )
+    return mb * 1024 * 1024
 
 
 def validate_magic_bytes(extension: str, content: bytes) -> bool:
@@ -83,7 +142,7 @@ def compute_sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def save_validated_upload(upload: UploadFile) -> SavedFileInfo:
+def save_validated_upload(upload: UploadFile, *, db: Session | None = None) -> SavedFileInfo:
     """Validate and safely store an uploaded PDF/JPG/JPEG/PNG file."""
     original_name = Path(upload.filename or "").name.strip()
     if not original_name or "." not in original_name:
@@ -108,14 +167,14 @@ def save_validated_upload(upload: UploadFile) -> SavedFileInfo:
                 detail=f"MIME type '{mime_type}' does not match extension '.{extension}'.",
             )
 
-    content = upload.file.read()
+    max_bytes = get_max_upload_bytes(db=db)
+    content = upload.file.read(max_bytes + 1)
     if not content:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is empty.",
         )
 
-    max_bytes = get_max_upload_bytes()
     if len(content) > max_bytes:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,

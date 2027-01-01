@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 
 from models import Document, OcrResult, utc_now
 from utils.file_handler import BACKEND_DIR, get_processed_dir, resolve_stored_file_path
+from utils.pii import mask_aadhaar_numbers
 
 
 @dataclass
@@ -249,7 +250,7 @@ def extract_text_from_document(file_path: str, file_extension: str) -> OcrOutput
             page_count=1,
             processed_image_path=None,
             processing_time_ms=int((time.perf_counter() - started) * 1000),
-            error_message=f"OCR processing error: {exc}",
+            error_message=f"OCR processing error: {mask_aadhaar_numbers(str(exc))}",
         )
 
 
@@ -285,17 +286,24 @@ def save_ocr_result_atomic(
         ).update({"is_latest": False}, synchronize_session=False)
         db.flush()
 
+        # Mask Aadhaar-like numbers before persisting OCR text to PostgreSQL.
+        safe_raw_text = mask_aadhaar_numbers(output.raw_text)
+        safe_cleaned_text = mask_aadhaar_numbers(output.cleaned_text)
+        safe_error_message = (
+            mask_aadhaar_numbers(output.error_message) if output.error_message else None
+        )
+
         new_ocr = OcrResult(
             document_id=document_id,
             engine_name=engine_name,
             ocr_status=output.ocr_status,
-            raw_text=output.raw_text,
-            cleaned_text=output.cleaned_text,
+            raw_text=safe_raw_text,
+            cleaned_text=safe_cleaned_text,
             page_count=output.page_count,
             ocr_confidence=output.ocr_confidence,
             processed_image_path=output.processed_image_path,
             processing_time_ms=output.processing_time_ms,
-            error_message=output.error_message,
+            error_message=safe_error_message,
             is_latest=True,
             processed_at=utc_now(),
         )

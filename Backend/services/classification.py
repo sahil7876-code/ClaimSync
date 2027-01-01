@@ -4,9 +4,12 @@ Document classification service for ClaimSync.
 Uses the trained Scikit-learn TF-IDF + LogisticRegression model saved at:
     Backend/ml_artifacts/doc_classifier.joblib
 
-Supported 6 approved categories:
+Supported 6 approved categories (matching database document_types.code):
     ID_PROOF, POLICY_DOCUMENT, CLAIM_FORM, DEATH_CERTIFICATE,
-    MEDICAL_RECORD, NOMINEE_DOCUMENT
+    MEDICAL_RECORD, BANK_PROOF
+
+Legacy model labels are normalized transparently via LEGACY_LABEL_ALIASES
+(e.g., NOMINEE_DOCUMENT -> BANK_PROOF) so no normal result emits old labels.
 
 If the ML artifact has not been trained yet, falls back transparently to
 `rule_keyword` (never claiming keyword matching is machine learning).
@@ -29,6 +32,20 @@ REPORT_PATH = ARTIFACTS_DIR / "evaluation_report.json"
 
 _cached_pipeline: Any = None
 _cached_mtime: float | None = None
+
+# Backward-compatible alias mapping for legacy model artifacts / labels.
+LEGACY_LABEL_ALIASES: dict[str, str] = {
+    "NOMINEE_DOCUMENT": "BANK_PROOF",
+}
+
+
+def normalize_document_type_code(code: str | None) -> str | None:
+    """Normalize legacy classifier labels to canonical database document_types.code."""
+    if code is None:
+        return None
+    normalized = str(code).strip().upper()
+    return LEGACY_LABEL_ALIASES.get(normalized, normalized)
+
 
 # Transparent rule-based fallback (used only when .joblib artifact is unavailable)
 DOCUMENT_KEYWORD_RULES: dict[str, dict[str, float]] = {
@@ -76,14 +93,21 @@ DOCUMENT_KEYWORD_RULES: dict[str, dict[str, float]] = {
         "physician": 3.0,
         "patient name": 4.0,
     },
-    "NOMINEE_DOCUMENT": {
-        "nominee declaration": 5.0,
-        "primary nominee": 4.0,
-        "share percentage": 4.0,
-        "cancelled cheque": 5.0,
-        "ifsc": 5.0,
+    "BANK_PROOF": {
+        "cancelled cheque": 5.5,
+        "bank passbook": 5.5,
         "passbook": 4.5,
+        "bank proof": 5.5,
+        "bank account": 4.0,
+        "ifsc": 5.0,
+        "micr": 4.0,
         "account number": 4.0,
+        "account holder": 4.0,
+        "nominee bank": 4.5,
+        "settlement": 2.5,
+        "nominee declaration": 3.5,
+        "primary nominee": 3.0,
+        "share percentage": 3.0,
     },
 }
 
@@ -124,7 +148,7 @@ def _classify_with_rules(cleaned: str, original_filename: str) -> Classification
             for phrase in kw_map:
                 if phrase.replace(" ", "_") in fname or phrase in fname:
                     return ClassificationResult(
-                        document_type_code=doc_code,
+                        document_type_code=normalize_document_type_code(doc_code),
                         classification_confidence=Decimal("25.00"),
                         method="filename_hint_only",
                         matched_keywords=[phrase],
@@ -155,7 +179,8 @@ def _classify_with_rules(cleaned: str, original_filename: str) -> Classification
     strength_ratio = min(1.0, best_score / 10.0)
     dominance_ratio = best_score / total_score if total_score > 0 else 0.0
     confidence = max(10.0, min(98.0, round((0.55 * strength_ratio + 0.45 * dominance_ratio) * 100.0, 2)))
-    return ClassificationResult(best_code, Decimal(str(confidence)), "rule_keyword", best_matches)
+    canonical_code = normalize_document_type_code(best_code)
+    return ClassificationResult(canonical_code, Decimal(str(confidence)), "rule_keyword", best_matches)
 
 
 def classify_document(text: str | None, original_filename: str = "") -> ClassificationResult:
@@ -174,11 +199,11 @@ def classify_document(text: str | None, original_filename: str = "") -> Classifi
     probs = pipeline.predict_proba([cleaned])[0]
     classes = list(pipeline.classes_)
     best_idx = int(probs.argmax())
-    best_code = str(classes[best_idx])
+    best_code = normalize_document_type_code(str(classes[best_idx]))
     best_prob = float(probs[best_idx])
 
     # Treat very low probability predictions as unknown so reviewers inspect manually
-    if best_prob < 0.25:
+    if best_prob < 0.25 or best_code is None:
         return ClassificationResult(
             document_type_code=None,
             classification_confidence=Decimal(f"{round(best_prob * 100.0, 2):.2f}"),

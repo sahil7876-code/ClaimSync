@@ -2,7 +2,7 @@
   "model_name": "Scikit-learn TF-IDF + LogisticRegression",
   "method_code": "sklearn_tfidf_logreg",
   "dataset_note": "Curated synthetic labelled corpus (academic demo only, not real customer records). Metrics reflect an actual stratified train/test split.",
-  "trained_at": "2026-12-18T19:22:57.617727+00:00",
+  "trained_at": "2027-01-01T13:07:46.053147+00:00",
   "total_samples": 72,
   "train_samples": 54,
   "test_samples": 18,
@@ -13,7 +13,7 @@
     "CLAIM_FORM",
     "DEATH_CERTIFICATE",
     "MEDICAL_RECORD",
-    "NOMINEE_DOCUMENT"
+    "BANK_PROOF"
   ],
   "accuracy": 1.0,
   "macro_precision": 1.0,
@@ -59,7 +59,7 @@
       "support": 3
     },
     {
-      "label": "NOMINEE_DOCUMENT",
+      "label": "BANK_PROOF",
       "precision": 1.0,
       "recall": 1.0,
       "f1_score": 1.0,
