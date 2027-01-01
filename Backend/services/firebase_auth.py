@@ -22,6 +22,9 @@ Security rules:
 
 from __future__ import annotations
 
+import base64
+import json
+import logging
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -36,7 +39,12 @@ from firebase_admin import credentials
 from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
-from models import Claim, Nominee, Policy, Policyholder, Role, User
+from models import Claim, Nominee, Policy, Policyholder, Role, User, utc_now
+from services.audit import record_audit_event
+
+logger = logging.getLogger("claimsync.firebase_auth")
+FIREBASE_ROLE_CLAIM_KEY = "claimsync_role"
+FIREBASE_ROLE_SYNC_AUDIT_EVENT = "SUPER_ADMIN_SYNCED_FROM_FIREBASE_CLAIM"
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(dotenv_path=BACKEND_DIR / ".env")
@@ -93,38 +101,79 @@ def _resolve_credentials_path() -> Path | None:
     return path
 
 
+def _load_credentials_json_from_env() -> dict[str, Any] | None:
+    """
+    Optionally load Firebase Admin service-account credentials from
+    FIREBASE_CREDENTIALS_JSON (raw JSON string or base64-encoded JSON) for
+    cloud container deployments where mounting a local JSON file is unsafe.
+    """
+    raw = os.getenv("FIREBASE_CREDENTIALS_JSON", "").strip()
+    if not raw:
+        return None
+    if not raw.startswith("{"):
+        try:
+            raw = base64.b64decode(raw).decode("utf-8")
+        except Exception as exc:
+            raise FirebaseNotConfiguredError(
+                "FIREBASE_CREDENTIALS_JSON is not valid JSON or base64-encoded JSON."
+            ) from exc
+    try:
+        parsed = json.loads(raw)
+    except Exception as exc:
+        raise FirebaseNotConfiguredError(
+            "FIREBASE_CREDENTIALS_JSON could not be parsed as valid JSON."
+        ) from exc
+    if not isinstance(parsed, dict) or not parsed.get("private_key") or not parsed.get("client_email"):
+        raise FirebaseNotConfiguredError(
+            "FIREBASE_CREDENTIALS_JSON is missing required service-account fields."
+        )
+    return parsed
+
+
 def is_firebase_configured() -> bool:
-    """Return True if a Firebase service-account JSON file path is set and exists."""
+    """Return True if Firebase Admin credentials are configured via file path or env JSON."""
     cred_path = _resolve_credentials_path()
-    return cred_path is not None and cred_path.is_file()
+    if cred_path is not None and cred_path.is_file():
+        return True
+    try:
+        return _load_credentials_json_from_env() is not None
+    except FirebaseNotConfiguredError:
+        return False
 
 
 def initialize_firebase() -> firebase_admin.App:
     """
-    Lazily initialize Firebase Admin SDK using the local service-account JSON.
+    Lazily initialize Firebase Admin SDK using either:
+    1. FIREBASE_CREDENTIALS_PATH (local service-account JSON file), or
+    2. FIREBASE_CREDENTIALS_JSON (raw or base64 JSON env var for cloud deployments).
 
     Never falls back to fake credentials or disables verification.
     """
     if firebase_admin._apps:
         return firebase_admin.get_app()
 
-    cred_path = _resolve_credentials_path()
-    if cred_path is None:
-        raise FirebaseNotConfiguredError(
-            "FIREBASE_CREDENTIALS_PATH is not set in Backend/.env. "
-            "Place your Firebase Admin service-account JSON locally and configure its path. "
-            "Real authentication cannot be verified until credentials are provided."
-        )
-    if not cred_path.is_file():
-        raise FirebaseNotConfiguredError(
-            "The file specified by FIREBASE_CREDENTIALS_PATH was not found. "
-            "Verify the path in Backend/.env."
-        )
-
     project_id = os.getenv("FIREBASE_PROJECT_ID", "").strip() or None
     options = {"projectId": project_id} if project_id else None
-    cred = credentials.Certificate(str(cred_path))
-    return firebase_admin.initialize_app(cred, options=options)
+
+    cred_path = _resolve_credentials_path()
+    if cred_path is not None:
+        if not cred_path.is_file():
+            raise FirebaseNotConfiguredError(
+                "The file specified by FIREBASE_CREDENTIALS_PATH was not found. "
+                "Verify the path in Backend/.env."
+            )
+        cred = credentials.Certificate(str(cred_path))
+        return firebase_admin.initialize_app(cred, options=options)
+
+    cred_dict = _load_credentials_json_from_env()
+    if cred_dict is not None:
+        cred = credentials.Certificate(cred_dict)
+        return firebase_admin.initialize_app(cred, options=options)
+
+    raise FirebaseNotConfiguredError(
+        "FIREBASE_CREDENTIALS_PATH (or FIREBASE_CREDENTIALS_JSON for cloud deployments) "
+        "is not set. Configure Firebase Admin credentials before calling protected endpoints."
+    )
 
 
 def verify_firebase_token(id_token: str) -> dict[str, Any]:
@@ -241,6 +290,146 @@ def get_role_by_code(db: Session, role_code: str) -> Role | None:
     return db.query(Role).filter(Role.role_code == role_code).first()
 
 
+def is_firebase_role_sync_enabled() -> bool:
+    """Return True only when ENABLE_FIREBASE_ROLE_SYNC is explicitly set to 'true'."""
+    return os.getenv("ENABLE_FIREBASE_ROLE_SYNC", "false").strip().lower() == "true"
+
+
+def _get_role_sync_allowed_emails() -> set[str]:
+    """Optional comma-separated email allowlist (empty set = no extra email filter)."""
+    raw = os.getenv("FIREBASE_ROLE_SYNC_ALLOWED_EMAILS", "").strip()
+    if not raw:
+        return set()
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def sync_super_admin_from_firebase_claim(
+    db: Session,
+    user: User,
+    claims: dict[str, Any],
+) -> bool:
+    """
+    Opt-in, one-way, audited synchronization of verified Firebase Custom Claim
+    `claimsync_role == "SUPER_ADMIN"` into PostgreSQL `users.role_id`.
+
+    Security guarantees:
+    - Disabled by default (requires ENABLE_FIREBASE_ROLE_SYNC=true).
+    - Trusts ONLY the cryptographically verified Firebase ID token `claims` dict.
+    - Accepts ONLY the exact key/value `claimsync_role: "SUPER_ADMIN"`.
+    - Promotes ONLY an existing, active PostgreSQL user whose firebase_uid and
+      verified token email match the database record (and optional allowlist).
+    - Never demotes existing SUPER_ADMIN accounts when the claim is absent.
+    - Updates role and records SUPER_ADMIN_SYNCED_FROM_FIREBASE_CLAIM atomically,
+      rolling back cleanly on any failure.
+    """
+    if not is_firebase_role_sync_enabled():
+        return False
+
+    raw_role_claim = claims.get(FIREBASE_ROLE_CLAIM_KEY)
+    if not isinstance(raw_role_claim, str) or raw_role_claim != ROLE_SUPER_ADMIN:
+        return False
+
+    if not user.is_active:
+        return False
+
+    claim_uid = str(claims.get("uid") or "").strip()
+    db_uid = str(user.firebase_uid or "").strip() if isinstance(user.firebase_uid, str) else ""
+    if not claim_uid or not db_uid or claim_uid != db_uid:
+        return False
+
+    # Never duplicate audit entries or disturb already-SUPER_ADMIN accounts.
+    if user.role_code == ROLE_SUPER_ADMIN:
+        return False
+
+    if claims.get("email_verified") is not True:
+        logger.warning(
+            "firebase_role_sync_skipped reason=email_not_verified user_id=%s",
+            user.id,
+        )
+        return False
+
+    raw_token_email = claims.get("email")
+    token_email = raw_token_email.strip().lower() if isinstance(raw_token_email, str) else ""
+    db_email = str(user.email or "").strip().lower()
+    if not token_email or not db_email or token_email != db_email:
+        logger.warning(
+            "firebase_role_sync_skipped reason=email_mismatch user_id=%s",
+            user.id,
+        )
+        return False
+
+    allowlist = _get_role_sync_allowed_emails()
+    if allowlist and token_email not in allowlist:
+        logger.warning(
+            "firebase_role_sync_skipped reason=email_not_allowlisted user_id=%s",
+            user.id,
+        )
+        return False
+
+    super_admin_role = (
+        db.query(Role)
+        .filter(Role.role_code == ROLE_SUPER_ADMIN)
+        .with_for_update()
+        .first()
+    )
+    if super_admin_role is None:
+        logger.warning(
+            "firebase_role_sync_skipped reason=missing_super_admin_role user_id=%s",
+            user.id,
+        )
+        return False
+
+    if user.role_id == super_admin_role.id:
+        db.rollback()
+        return False
+
+    previous_role_id = user.role_id
+    previous_role = user.role
+    previous_role_code = user.role_code or None
+    previous_updated_at = user.updated_at
+    now = utc_now()
+
+    user.role_id = super_admin_role.id
+    user.role = super_admin_role
+    user.updated_at = now
+    try:
+        record_audit_event(
+            db,
+            event_type=FIREBASE_ROLE_SYNC_AUDIT_EVENT,
+            target_type="user",
+            target_id=user.id,
+            actor_user_id=None,
+            actor_role="FIREBASE_CUSTOM_CLAIM",
+            metadata={
+                "target_email": user.email,
+                "previous_role_code": previous_role_code,
+                "new_role_code": ROLE_SUPER_ADMIN,
+                "claim_key": FIREBASE_ROLE_CLAIM_KEY,
+            },
+        )
+        db.commit()
+    except Exception as exc:
+        user.role_id = previous_role_id
+        user.role = previous_role
+        user.updated_at = previous_updated_at
+        db.rollback()
+        logger.error(
+            "firebase_role_sync_failed user_id=%s error=%s",
+            user.id,
+            type(exc).__name__,
+        )
+        return False
+
+    db.refresh(user)
+    logger.info(
+        "firebase_role_sync_promoted user_id=%s previous_role=%s new_role=%s",
+        user.id,
+        previous_role_code,
+        ROLE_SUPER_ADMIN,
+    )
+    return True
+
+
 def get_current_user(
     claims: dict[str, Any] = Depends(get_firebase_claims),
     db: Session = Depends(get_db),
@@ -263,6 +452,7 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This user account is inactive. Contact an administrator.",
         )
+    sync_super_admin_from_firebase_claim(db, user, claims)
     # Default-deny if DB role is missing or unrecognized.
     if user.role_code not in VALID_ROLES:
         raise HTTPException(
