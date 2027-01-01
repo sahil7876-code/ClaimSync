@@ -8,11 +8,112 @@ verification results, and admin review endpoints.
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_INDIAN_MOBILE_ALLOWED_CHARS_RE = re.compile(r"^\+?[0-9\s\-]+$")
+_INDIAN_MOBILE_10_RE = re.compile(r"^[6-9]\d{9}$")
+_EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,63}$"
+)
+NOMINEE_RELATIONSHIPS = ("Spouse", "Child", "Parent", "Sibling", "Other")
+_NOMINEE_RELATIONSHIP_MAP = {r.lower(): r for r in NOMINEE_RELATIONSHIPS}
+_NOMINEE_NAME_ALLOWED_PUNCT = set(" .'-’")
+
+
+def _validate_indian_mobile_phone(value: object) -> str | None:
+    """
+    Validate and normalize an optional Indian mobile number to exactly 10 digits.
+
+    Accepts:
+    - None or blank string -> None
+    - 10 digits starting with 6-9
+    - Optional +91 or 91 country-code prefix
+    - Common spaces and hyphens as separators
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Enter a valid 10-digit Indian mobile number.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not _INDIAN_MOBILE_ALLOWED_CHARS_RE.fullmatch(cleaned):
+        raise ValueError("Enter a valid 10-digit Indian mobile number.")
+
+    compact = re.sub(r"[\s\-]+", "", cleaned)
+    if compact.startswith("+91"):
+        digits = compact[3:]
+    elif compact.startswith("+"):
+        raise ValueError("Enter a valid 10-digit Indian mobile number.")
+    elif len(compact) == 12 and compact.startswith("91"):
+        digits = compact[2:]
+    else:
+        digits = compact
+
+    if not _INDIAN_MOBILE_10_RE.fullmatch(digits):
+        raise ValueError("Enter a valid 10-digit Indian mobile number.")
+    return digits
+
+
+def _validate_optional_email(value: object) -> str | None:
+    """Validate optional email format without altering original case."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Enter a valid email address.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 255 or " " in cleaned or ".." in cleaned:
+        raise ValueError("Enter a valid email address.")
+    local_part = cleaned.split("@", 1)[0]
+    if local_part.startswith(".") or local_part.endswith("."):
+        raise ValueError("Enter a valid email address.")
+    if not _EMAIL_RE.fullmatch(cleaned):
+        raise ValueError("Enter a valid email address.")
+    return cleaned
+
+
+def _validate_nominee_name(value: object) -> str:
+    """Validate nominee full name (2-200 chars, contains letters, allows Indian punctuation)."""
+    if not isinstance(value, str):
+        raise ValueError("Nominee name is required.")
+    cleaned = re.sub(r"\s+", " ", value.strip())
+    if not cleaned:
+        raise ValueError("Nominee name cannot be blank.")
+    if len(cleaned) < 2:
+        raise ValueError("Nominee name must be at least 2 characters.")
+    if len(cleaned) > 200:
+        raise ValueError("Nominee name must not exceed 200 characters.")
+    if not any(ch.isalpha() for ch in cleaned):
+        raise ValueError("Nominee name must contain alphabetic characters.")
+    if not all(ch.isalpha() or ch in _NOMINEE_NAME_ALLOWED_PUNCT for ch in cleaned):
+        raise ValueError(
+            "Nominee name may contain only letters, spaces, periods, apostrophes, and hyphens."
+        )
+    return cleaned
+
+
+def _validate_nominee_relationship(value: object) -> str:
+    """Restrict nominee relationship strictly to supported values (canonicalized case)."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Relationship must be one of: {', '.join(NOMINEE_RELATIONSHIPS)}."
+        )
+    cleaned = value.strip().lower()
+    canonical = _NOMINEE_RELATIONSHIP_MAP.get(cleaned)
+    if canonical is None:
+        raise ValueError(
+            f"Relationship must be one of: {', '.join(NOMINEE_RELATIONSHIPS)}."
+        )
+    return canonical
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +272,23 @@ class PolicyResponse(BaseModel):
     created_at: datetime
 
 
+class PolicyLookupResponse(BaseModel):
+    """
+    Minimal non-sensitive summary returned by GET /api/policies/lookup.
+
+    Never exposes full policyholder name, full mobile number, date of birth,
+    email, address, policy values, or whether a ClaimSync account is linked.
+    """
+
+    found: bool = True
+    policy_number: str
+    plan_name: str
+    policy_type: str
+    status: str
+    policyholder_name_masked: str | None = None
+    phone_masked: str | None = None
+
+
 class PolicyLinkRequest(BaseModel):
     link_type: str = Field(default="POLICYHOLDER", pattern="^(POLICYHOLDER|NOMINEE)$")
     policy_number: str = Field(..., min_length=3, max_length=64)
@@ -220,7 +338,7 @@ class FollowupCreateRequest(BaseModel):
 # Nominees
 # ---------------------------------------------------------------------------
 class NomineeCreate(BaseModel):
-    policy_id: int
+    policy_id: int = Field(..., gt=0)
     user_id: int | None = None
     full_name: str = Field(..., min_length=2, max_length=200)
     relationship_to_insured: str = Field(..., min_length=2, max_length=60)
@@ -230,8 +348,30 @@ class NomineeCreate(BaseModel):
     address: str | None = None
     id_proof_type: str | None = Field(default=None, max_length=50)
     id_proof_last4: str | None = Field(default=None, max_length=10)
-    share_percentage: Decimal = Field(default=Decimal("100.00"), gt=0, le=100)
+    share_percentage: Decimal = Field(
+        default=Decimal("100.00"), gt=0, le=100, max_digits=5, decimal_places=2
+    )
     is_primary: bool = True
+
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def validate_full_name(cls, value: object) -> str:
+        return _validate_nominee_name(value)
+
+    @field_validator("relationship_to_insured", mode="before")
+    @classmethod
+    def validate_relationship(cls, value: object) -> str:
+        return _validate_nominee_relationship(value)
+
+    @field_validator("phone", mode="before")
+    @classmethod
+    def validate_phone(cls, value: object) -> str | None:
+        return _validate_indian_mobile_phone(value)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def validate_email(cls, value: object) -> str | None:
+        return _validate_optional_email(value)
 
 
 class NomineeUpdate(BaseModel):
@@ -244,8 +384,34 @@ class NomineeUpdate(BaseModel):
     address: str | None = None
     id_proof_type: str | None = Field(default=None, max_length=50)
     id_proof_last4: str | None = Field(default=None, max_length=10)
-    share_percentage: Decimal | None = Field(default=None, gt=0, le=100)
+    share_percentage: Decimal | None = Field(
+        default=None, gt=0, le=100, max_digits=5, decimal_places=2
+    )
     is_primary: bool | None = None
+
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def validate_full_name(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return _validate_nominee_name(value)
+
+    @field_validator("relationship_to_insured", mode="before")
+    @classmethod
+    def validate_relationship(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return _validate_nominee_relationship(value)
+
+    @field_validator("phone", mode="before")
+    @classmethod
+    def validate_phone(cls, value: object) -> str | None:
+        return _validate_indian_mobile_phone(value)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def validate_email(cls, value: object) -> str | None:
+        return _validate_optional_email(value)
 
 
 class ClaimantOptionResponse(BaseModel):
@@ -330,7 +496,25 @@ class ClaimStatusUpdateRequest(BaseModel):
 
 class ClaimAssignRequest(BaseModel):
     assigned_officer_id: int | None = None
+    assigned_verifier_id: int | None = None
     remarks: str | None = None
+
+
+class ClaimRecommendationRequest(BaseModel):
+    recommended_action: str = Field(
+        ...,
+        pattern="^(APPROVE|REJECT|REQUEST_DOCUMENTS|ESCALATE)$",
+    )
+    remarks: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("recommended_action", mode="before")
+    @classmethod
+    def normalize_recommended_action(cls, value: object) -> str:
+        return str(value or "").strip().upper()
+
+
+class VerificationReviewRequest(BaseModel):
+    reviewer_notes: str | None = Field(default=None, max_length=2000)
 
 
 class ClaimStatusHistoryResponse(BaseModel):
@@ -367,7 +551,23 @@ class VerificationResultResponse(BaseModel):
     severity: str
     explanation: str | None = None
     is_human_reviewed: bool
+    reviewed_by_user_id: int | None = None
+    reviewed_at: datetime | None = None
+    reviewer_notes: str | None = None
     checked_at: datetime
+
+
+class ClaimMatchResult(BaseModel):
+    """Transparent, deterministic document-to-claim identity matching summary."""
+
+    claim_match_score: float = 0.0
+    match_status: str = "UNVERIFIED"
+    warning: str | None = None
+    matched_fields: list[str] = Field(default_factory=list)
+    mismatched_fields: list[str] = Field(default_factory=list)
+    missing_fields: list[str] = Field(default_factory=list)
+    match_reasons: list[str] = Field(default_factory=list)
+    human_review_required: bool = True
 
 
 class DocumentSummaryResponse(BaseModel):
@@ -376,6 +576,8 @@ class DocumentSummaryResponse(BaseModel):
     id: int
     claim_id: int
     claim_number: str | None = None
+    claim_status: str | None = None
+    uploaded_by_user_id: int | None = None
     original_filename: str
     file_extension: str
     mime_type: str
@@ -387,6 +589,11 @@ class DocumentSummaryResponse(BaseModel):
     ocr_status: str
     ocr_confidence: Decimal | None = None
     classification_confidence: Decimal | None = None
+    claim_match: ClaimMatchResult | None = None
+    display_status: str | None = None
+    status_message: str | None = None
+    action_required: bool = False
+    can_delete: bool = False
     is_duplicate: bool
     duplicate_of_document_id: int | None = None
     is_suspicious: bool
@@ -408,6 +615,8 @@ class ClaimResponse(BaseModel):
     claim_type_name: str | None = None
     assigned_officer_id: int | None = None
     assigned_officer_name: str | None = None
+    assigned_verifier_id: int | None = None
+    assigned_verifier_name: str | None = None
     incident_date: date | None = None
     claim_amount: Decimal
     description: str | None = None
@@ -418,6 +627,11 @@ class ClaimResponse(BaseModel):
     missing_document_count: int
     has_suspicious_flags: bool
     admin_remarks: str | None = None
+    recommended_action: str | None = None
+    recommended_by_user_id: int | None = None
+    recommended_by_name: str | None = None
+    recommended_at: datetime | None = None
+    recommendation_remarks: str | None = None
     decided_by_user_id: int | None = None
     decided_at: datetime | None = None
     decision_reason: str | None = None
@@ -442,6 +656,23 @@ class RoleResponse(BaseModel):
     role_code: str
     role_name: str
     description: str | None = None
+    assignable: bool = True
+
+
+class SystemSettingResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    key: str
+    value: Any
+    scope: str
+    updated_by_user_id: int | None = None
+    updated_at: datetime | None = None
+
+
+class SystemSettingUpdateItem(BaseModel):
+    key: str = Field(..., min_length=2, max_length=100)
+    value: Any
+    scope: str | None = Field(default=None, pattern="^(SYSTEM|OPERATIONAL)$")
 
 
 class AdminUserCreateRequest(BaseModel):
