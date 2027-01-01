@@ -3,7 +3,7 @@ ClaimSync Demo Documents — Missing Documents & Testing Guide
 
 Target Demo Policy : LIC-DEMO-2026-001 (Whole Life Plan, Sum Assured: 1000000)
 Insured            : Rajeshwar Rao Deshmukh
-Nominee / Claimant : Ananya Deshmukh (linked to smith@gmail.com)
+Nominee / Claimant : Ananya Deshmukh (synthetic demo nominee; link to an eligible CLAIMANT account)
 Claim Type         : DEATH (Death Claim)
 Incident Date      : 2026-08-14 (Pune, Maharashtra)
 

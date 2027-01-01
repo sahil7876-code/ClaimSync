@@ -3,9 +3,9 @@
 **AI-Powered Life Insurance Claims Management & Intelligent Document Verification System**  
 *(MES IMCC FY MCA Project)*
 
-ClaimSync streamlines life insurance claim processing with centralized policyholder, policy, nominee, claim, and document management, backed by explainable AI-assisted document processing (OpenCV preprocessing, Tesseract OCR, Poppler PDF rendering, Scikit-learn TF-IDF + LogisticRegression classification, regex field extraction, and RapidFuzz matching).
+ClaimSync streamlines life insurance claim processing with centralized policyholder, policy, nominee, claim, and document management under a **five-role RBAC hierarchy** (`SUPER_ADMIN`, `ADMIN`, `CLAIMS_OFFICER`, `VERIFIER`, `CLAIMANT`), backed by explainable AI-assisted document processing (OpenCV preprocessing, Tesseract OCR, Poppler PDF rendering, Scikit-learn TF-IDF + LogisticRegression classification, regex field extraction, and RapidFuzz matching).
 
-> **Decision-support only:** AI checks never automatically approve, reject, or settle a claim, and OCR output alone is never treated as proof of document authenticity. Final claim decisions remain strictly under authorized human control (`ADMIN` / `CLAIMS_OFFICER`), enforced by both backend RBAC and PostgreSQL constraints.
+> **Decision-support only:** AI checks never automatically approve, reject, or settle a claim, and OCR output alone is never treated as proof of document authenticity. Final claim decisions (`APPROVED`, `REJECTED`, `SETTLED`) remain strictly under authorized human control (**`SUPER_ADMIN`** and **`ADMIN`** only), enforced by backend RBAC, state-machine validation, and PostgreSQL constraints.
 
 ---
 
@@ -13,42 +13,63 @@ ClaimSync streamlines life insurance claim processing with centralized policyhol
 
 | Layer | Technology | Location |
 | --- | --- | --- |
-| **Backend API** | Python, FastAPI, Uvicorn, Pydantic, SQLAlchemy 2.x | `Backend/` |
-| **Database** | PostgreSQL (`psycopg` v3 driver) — approved 15-table schema | Local PostgreSQL instance (`claimsync_db`) |
-| **Authentication** | Firebase Authentication (frontend) + Firebase Admin SDK (backend token verification) | `Frontend/react-frontend/src/firebase.js`, `Backend/services/firebase_auth.py` |
+| **Backend API** | Python `3.14+`, FastAPI, Uvicorn, Pydantic, SQLAlchemy 2.x | `Backend/` |
+| **Database** | PostgreSQL `19` (`psycopg` v3 driver) — **17-table schema** | Local PostgreSQL instance (`claimsync_db`) |
+| **Authentication** | Firebase Authentication (frontend) + Firebase Admin SDK (backend verification with `check_revoked=True`) | `Frontend/react-frontend/src/firebase.js`, `Backend/services/firebase_auth.py` |
+| **Audit & Settings** | Append-only `audit_logs` + persistent `system_settings` (`SYSTEM` vs `OPERATIONAL` scope) | `Backend/services/audit.py`, `Backend/routes/admin.py` |
 | **OCR & Image Pipeline** | OpenCV (`opencv-python-headless`), Pillow, `pdf2image`, Poppler (`pdftoppm`), Tesseract OCR (`pytesseract`), NumPy | `Backend/services/ocr.py` |
 | **Classification & Verification** | Scikit-learn (`TfidfVectorizer` + `LogisticRegression`), `joblib`, Pandas, RapidFuzz | `Backend/services/classification.py`, `Backend/services/extraction.py`, `Backend/services/verification.py` |
-| **Frontend UI** | React 19, Vite 8, React Router 7 | `Frontend/react-frontend/` |
+| **Active Frontend UI** | React `19`, Vite `8`, React Router `7` | `Frontend/react-frontend/` |
 
-### Project Structure
+### Five-Role RBAC Hierarchy
+
+| Role | Scope & Permissions |
+| --- | --- |
+| **`SUPER_ADMIN`** | Full system-level administration: create/manage/activate/deactivate `ADMIN` and operational accounts, manage `SYSTEM` and `OPERATIONAL` settings, view all claims/documents/audit logs, make final claim decisions (`APPROVED`, `REJECTED`, `SETTLED`). **Cannot** create/promote/modify `SUPER_ADMIN` via HTTP APIs (CLI bootstrap only). |
+| **`ADMIN`** | Operational administration: manage `CLAIMS_OFFICER`, `VERIFIER`, and `CLAIMANT` accounts, manage policyholders/policies/nominees, assign officers & verifiers, edit `OPERATIONAL` settings, view audit logs/reports, make final claim decisions. **Cannot** view/modify `SUPER_ADMIN`, peer `ADMIN` accounts, own role, or `SYSTEM` settings. |
+| **`CLAIMS_OFFICER`** | Access strictly assigned claims (`assigned_officer_id`), review documents, create follow-ups, submit recommendations (`APPROVE`, `REJECT`, `REQUEST_DOCUMENTS`, `ESCALATE`). **Cannot** make final decisions or manage users/settings. |
+| **`VERIFIER`** | Access strictly assigned verification tasks (`assigned_verifier_id`), inspect/download documents, re-run OCR, submit human-reviewed verification results. **Cannot** upload files, create follow-ups, recommend, change claim status, or make final decisions. |
+| **`CLAIMANT`** | Self-service portal: public registration always assigns `CLAIMANT`; view own/nominee-linked policies and own claims, register claims against eligible policies, upload/download own documents. **Blocked** from internal staff remarks, raw verification endpoints, OCR endpoints, audit logs, and admin pages. |
+
+---
+
+## Project Structure
 
 ```text
 ClaimSync/
 ├── README.md
+├── .gitignore
 ├── Backend/
 │   ├── main.py                     # FastAPI entry point & CORS setup
 │   ├── database.py                 # Lazy SQLAlchemy PostgreSQL engine
-│   ├── models.py                   # All 15 approved ORM models
+│   ├── models.py                   # 17 SQLAlchemy ORM models
 │   ├── schemas.py                  # Pydantic request/response schemas
 │   ├── requirements.txt            # Python dependencies
 │   ├── .env.example                # Safe environment variable template
-│   ├── .gitignore                  # Excludes venv, .env, secrets, uploads
+│   ├── migrations/
+│   │   ├── 001_phase1_five_role_rbac_up.sql
+│   │   └── 001_phase1_five_role_rbac_down.sql
 │   ├── routes/                     # Auth, customers, policies, nominees, claims, documents, verification, admin
-│   ├── services/                   # Firebase auth, OCR, ML classification, extraction, verification
-│   ├── utils/                      # File validation & shared ownership/completeness helpers
+│   ├── services/                   # Firebase auth/RBAC, audit, OCR, ML classification, extraction, verification
+│   ├── utils/                      # Secure upload validation & ownership/completeness helpers
 │   ├── scripts/
-│   │   ├── seed_lookups.py         # Idempotent seed for static lookup tables
-│   │   ├── bootstrap_admin.py      # Secure one-time CLI to promote initial ADMIN
-│   │   └── train_classifier.py     # Reproducible Scikit-learn training & evaluation script
-│   ├── ml_artifacts/               # Trained classifier artifact & held-out evaluation report
+│   │   ├── seed_lookups.py                 # Idempotent lookup seed (5 roles + claim/doc types)
+│   │   ├── bootstrap_admin.py              # Legacy CLI to promote initial ADMIN
+│   │   ├── bootstrap_super_admin.py        # Hardened one-time CLI to promote initial SUPER_ADMIN
+│   │   ├── phase1_live_migration_checklist.ps1
+│   │   ├── phase1_live_migration_verify.ps1
+│   │   └── train_classifier.py             # Reproducible Scikit-learn training & evaluation script
+│   ├── ml_artifacts/               # Trained classifier artifact & evaluation report
 │   ├── demo_docs/                  # Watermarked synthetic demo PDF/PNG files (no real data)
-│   └── tests/                      # Offline unit & RBAC isolation test suite (pytest)
+│   └── tests/                      # Offline unit, RBAC hierarchy & security regression tests (pytest)
 └── Frontend/
-    └── react-frontend/
+    └── react-frontend/             # Active React + Vite frontend
         ├── package.json
         ├── package-lock.json
-        └── src/                    # React pages, components, AuthContext, api.js, firebase.js
+        └── src/                    # Pages, components, context/AuthContext.jsx, context/useAuth.js, permissions.js
 ```
+
+> **Note:** Always run frontend commands inside `Frontend/react-frontend/`. The root-level `react-frontend/` directory is an older copy containing no unique files, and root `Database/` contains legacy SQL documentation.
 
 ---
 
@@ -56,251 +77,155 @@ ClaimSync/
 
 | Tool | Tested / Recommended Version | Notes |
 | --- | --- | --- |
-| **Python** | `3.14.7` (or `3.12+`) | Ensure `Add python.exe to PATH` is checked during installation. |
-| **Node.js & npm** | Node `20+` LTS (with npm `10+`) | Required for the React / Vite frontend. |
-| **PostgreSQL** | PostgreSQL `19` (or `16+`) | Remember the `postgres` superuser password set during installation. Default port: `5432`. |
-| **Tesseract OCR** | `5.5.x` for Windows | Needed for real text extraction from images and scanned PDFs. |
-| **Poppler** | `26.x` (Windows release) | Needed by `pdf2image` (`pdftoppm.exe`) to render PDF pages for OCR. |
-| **Firebase Project** | Firebase Auth + Admin SDK | Required for login and backend Bearer ID token verification. |
+| **Python** | `3.14.7` (or `3.12+`) | Use `Backend\venv` for all Python commands. |
+| **Node.js & npm** | Node `20+` LTS (npm `10+`) | Required for `Frontend\react-frontend`. |
+| **PostgreSQL** | PostgreSQL `19` | Default port `5432`, database `claimsync_db`. |
+| **Tesseract OCR** | `5.5.x` for Windows | Needed for text extraction from images and scanned PDFs. |
+| **Poppler** | `26.x` (Windows release) | Needed by `pdf2image` (`pdftoppm.exe`) for PDF OCR. |
+| **Firebase Project** | Firebase Auth + Admin SDK | Project ID configured locally via `Backend\.env`. |
 
 ---
 
 ## 1. PostgreSQL Database Setup
 
-1. Ensure the PostgreSQL Windows service (for example, `postgresql-x64-19`) is **Running**.
-2. Open **pgAdmin 4** or **SQL Shell (psql)** as the `postgres` user and create the empty database:
+1. Ensure the PostgreSQL Windows service (e.g., `postgresql-x64-19`) is **Running**.
+2. Create an empty database (for fresh installations only):
 
    ```sql
    CREATE DATABASE claimsync_db;
    ```
 
-   *(You do **not** need to import any personal data or dump from another machine. Steps below create the clean approved 15-table schema and static lookup rows.)*
+3. For a **fresh** database, create all 17 tables and seed the 5 roles + lookup data:
+
+   ```powershell
+   cd D:\ClaimSync\ClaimSync\Backend
+   .\venv\Scripts\activate
+   python -c "from database import get_engine, Base; import models; Base.metadata.create_all(bind=get_engine()); print('Tables:', len(Base.metadata.tables))"
+   python -m scripts.seed_lookups
+   ```
+
+4. For an **existing** 15-table pre-RBAC database, apply the versioned additive migration **after** taking a verified backup:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File "Backend\scripts\phase1_live_migration_checklist.ps1"
+   & "C:\Program Files\PostgreSQL\19\bin\psql.exe" -h localhost -p 5432 -U postgres -d claimsync_db -v ON_ERROR_STOP=1 -f "Backend\migrations\001_phase1_five_role_rbac_up.sql"
+   powershell -ExecutionPolicy Bypass -File "Backend\scripts\phase1_live_migration_verify.ps1"
+   ```
+
+### 17 Database Tables
+- `roles` (`ADMIN`, `CLAIMS_OFFICER`, `VERIFIER`, `CLAIMANT`, `SUPER_ADMIN`)
+- `users` *(no passwords stored in PostgreSQL)*
+- `policyholders`, `policies`, `nominees`
+- `claim_types`, `document_types`, `claim_type_document_requirements`
+- `claims` *(includes `assigned_officer_id`, `assigned_verifier_id`, recommendation fields, and human-decision constraints)*
+- `documents`, `ocr_results`, `extracted_fields`, `document_analysis`
+- `verification_results` *(includes human reviewer metadata)*
+- `claim_status_history`
+- `audit_logs` *(append-only security & privileged action log; JSONB metadata sanitized against secrets)*
+- `system_settings` *(persistent `SYSTEM` / `OPERATIONAL` settings)*
 
 ---
 
-## 2. Backend Setup (Windows)
-
-Open **PowerShell** or **Command Prompt** inside the `Backend` folder:
+## 2. Backend & Environment Setup (Windows)
 
 ```powershell
-cd Backend
+cd D:\ClaimSync\ClaimSync\Backend
 python -m venv venv
-venv\Scripts\activate
+.\venv\Scripts\activate
 pip install -r requirements.txt
-```
-
-> If PowerShell blocks activation scripts, run this once for the current session:
-> ```powershell
-> Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-> .\venv\Scripts\Activate.ps1
-> ```
-> Or use Command Prompt (`cmd`) with `venv\Scripts\activate.bat`.
-
-### Configure Environment Variables
-
-Copy the template to `Backend\.env` (never commit `.env`):
-
-```powershell
 copy .env.example .env
 ```
 
-Edit `Backend\.env` and fill in your local values:
+Edit `Backend\.env` locally (never commit `.env` or Firebase keys):
+- `DATABASE_URL=postgresql+psycopg://postgres:<YOUR_PASSWORD>@localhost:5432/claimsync_db`
+- `FIREBASE_CREDENTIALS_PATH=firebase-service-account.json`
+- `FIREBASE_PROJECT_ID=<YOUR_FIREBASE_PROJECT_ID>`
+- `CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173`
+- `TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe` *(optional if on `PATH`)*
+- `POPPLER_PATH=C:\poppler\Library\bin` *(optional if on `PATH`)*
 
-```env
-APP_NAME=ClaimSync API
-APP_ENV=development
-DEBUG=true
-HOST=0.0.0.0
-PORT=8000
+### Persistent System Settings (`system_settings`)
+| Key | Scope | Editable By | Behavior |
+| --- | --- | --- | --- |
+| `ocr_confidence_threshold` | `OPERATIONAL` | `ADMIN`, `SUPER_ADMIN` | Integer `0..100` (default `75`) used in verification flagging |
+| `auto_followup_days` | `OPERATIONAL` | `ADMIN`, `SUPER_ADMIN` | Integer `1..90` (default `7`) |
+| `allow_public_registration` | `SYSTEM` | `SUPER_ADMIN` only | Boolean (default `true`); blocks **new** public sign-ups (`403`) while allowing existing active users to sign in |
+| `max_upload_size_mb` | `SYSTEM` | `SUPER_ADMIN` only | Integer `1..50` (default `10`); enforced server-side on `/api/documents/upload` |
+| `enforce_token_revocation` | `SYSTEM` | `SUPER_ADMIN` only | Boolean (default `true`); backend always passes `check_revoked=True` (fail-closed) |
 
-CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
-
-DATABASE_URL=postgresql+psycopg://postgres:YOUR_POSTGRES_PASSWORD@localhost:5432/claimsync_db
-
-FIREBASE_CREDENTIALS_PATH=firebase-service-account.json
-FIREBASE_PROJECT_ID=YOUR_FIREBASE_PROJECT_ID
-
-UPLOAD_DIR=uploads/documents
-PROCESSED_DIR=uploads/processed
-MAX_UPLOAD_SIZE_MB=10
-ALLOWED_EXTENSIONS=pdf,jpg,jpeg,png
-
-TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe
-POPPLER_PATH=C:\poppler\Library\bin
-
-OCR_LOW_CONFIDENCE_THRESHOLD=60
-NAME_MATCH_THRESHOLD=80
-DUPLICATE_TEXT_SIMILARITY_THRESHOLD=90
-```
-
----
-
-## 3. Tesseract OCR & Poppler Installation (Windows)
-
-### Tesseract OCR
-1. Download the Windows installer (UB Mannheim build) for Tesseract `5.x`.
-2. Install to the default location: `C:\Program Files\Tesseract-OCR`.
-3. Either add `C:\Program Files\Tesseract-OCR` to your Windows `PATH`, **or** set `TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe` in `Backend\.env`.
-4. Verify in a new terminal:
-   ```powershell
-   "C:\Program Files\Tesseract-OCR\tesseract.exe" --version
-   ```
-
-### Poppler (`pdftoppm`)
-1. Download a Windows Poppler release archive (`.zip`) and extract it, e.g. to `C:\poppler`.
-2. Locate the `Library\bin` folder containing `pdftoppm.exe` (for example `C:\poppler\poppler-XX.XX.0\Library\bin` or `C:\poppler\Library\bin`).
-3. Either add that `Library\bin` folder to your Windows `PATH`, **or** set `POPPLER_PATH=<full path to Library\bin>` in `Backend\.env`.
-4. Verify in a new terminal:
-   ```powershell
-   pdftoppm -v
-   ```
-   *(If `TESSERACT_CMD` or `POPPLER_PATH` are missing, uploads still succeed safely and record `ocr_status = 'FAILED'` with a clear error message instead of fabricating OCR text.)*
-
----
-
-## 4. Firebase Configuration
-
-Never share or commit private service-account JSON keys or passwords.
-
-1. Go to the **Firebase Console** and open the ClaimSync Firebase project (or create your own project with **Email/Password** and **Google** sign-in enabled under **Authentication → Sign-in method**).
-2. Open **Project Settings → Service accounts → Generate new private key**.
-3. Save the downloaded JSON file locally inside `Backend\` as `firebase-service-account.json` (already excluded by `Backend\.gitignore`).
-4. In `Backend\.env`, set:
-   ```env
-   FIREBASE_CREDENTIALS_PATH=firebase-service-account.json
-   FIREBASE_PROJECT_ID=<your-firebase-project-id>
-   ```
-5. The React frontend's Firebase web configuration lives in `Frontend\react-frontend\src\firebase.js`. If you use a **new** Firebase project of your own, replace that web config object with your own Firebase Web App settings so frontend ID tokens match the backend Admin SDK project.
-6. Optional: if your backend runs on a URL other than `http://localhost:8000`, create `Frontend\react-frontend\.env` with:
-   ```env
-   VITE_API_URL=http://localhost:8000
-   ```
-
----
-
-## 5. Initialize the Approved 15-Table PostgreSQL Schema
-
-With `Backend\venv` activated and `DATABASE_URL` configured in `Backend\.env`, run:
+### One-Time `SUPER_ADMIN` Bootstrap (CLI Only)
+Public registration always assigns `CLAIMANT`. After a dedicated account signs in via Firebase and syncs to PostgreSQL, promote it manually via CLI (requires explicit `--confirm`; never run with `--allow-additional` for the initial bootstrap):
 
 ```powershell
-cd Backend
-venv\Scripts\activate
-
-# 1. Create the approved 15 tables (safe: only creates missing tables)
-python -c "from database import get_engine, Base; import models; Base.metadata.create_all(bind=get_engine()); print('Created/verified tables:', len(Base.metadata.tables))"
-
-# 2. Seed static lookup tables (idempotent)
-python -m scripts.seed_lookups
-```
-
-This creates the 15 approved tables:
-- `roles` (`ADMIN`, `CLAIMS_OFFICER`, `VERIFIER`, `CLAIMANT`)
-- `users` *(no passwords stored in PostgreSQL)*
-- `policyholders`
-- `policies`
-- `nominees`
-- `claim_types` (`DEATH`, `MATURITY`, `CRITICAL_ILLNESS`)
-- `document_types` (`DEATH_CERTIFICATE`, `POLICY_DOCUMENT`, `ID_PROOF`, `CLAIM_FORM`, `BANK_PROOF`, `MEDICAL_RECORD`)
-- `claim_type_document_requirements`
-- `claims`
-- `documents`
-- `ocr_results`
-- `extracted_fields`
-- `document_analysis`
-- `verification_results`
-- `claim_status_history`
-
-### Optional: Re-train the Scikit-learn Document Classifier
-The trained model is already included under `Backend\ml_artifacts\`. To reproduce training and regenerate real held-out evaluation metrics:
-
-```powershell
-python scripts\train_classifier.py
-```
-
-### Promote Your First Administrator (One-Time Manual CLI)
-Public registration **always** assigns `CLAIMANT` (even for the very first account). After you start the app and sign in once via the frontend (so your Firebase account syncs into PostgreSQL `users`), promote that account to `ADMIN`:
-
-```powershell
-python -m scripts.bootstrap_admin --email your.admin@example.com --confirm
+cd D:\ClaimSync\ClaimSync\Backend
+.\venv\Scripts\python.exe -m scripts.bootstrap_super_admin --email <VERIFIED_EMAIL> --confirm
 ```
 
 ---
 
-## 6. Frontend Setup (Windows)
-
-Open a **second** terminal inside `Frontend\react-frontend`:
-
-```powershell
-cd Frontend\react-frontend
-npm install
-```
-
-*(Both `package.json` and `package-lock.json` are committed so `npm install` installs compatible pinned versions cleanly.)*
-
----
-
-## 7. Running the Application (Two Separate Terminals)
+## 3. Running the Application (Two Terminals)
 
 ### Terminal 1 — FastAPI Backend
 ```powershell
-cd Backend
-venv\Scripts\activate
+cd D:\ClaimSync\ClaimSync\Backend
+.\venv\Scripts\activate
 uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 ### Terminal 2 — React / Vite Frontend
 ```powershell
-cd Frontend\react-frontend
+cd D:\ClaimSync\ClaimSync\Frontend\react-frontend
+npm install
 npm run dev
 ```
 
-### Local URLs
 | Service | URL |
 | --- | --- |
 | **Frontend (React / Vite)** | `http://localhost:5173` |
 | **Backend API Base** | `http://127.0.0.1:8000` |
-| **Backend Health Check** | `http://127.0.0.1:8000/api/health` |
+| **Health Check** | `http://127.0.0.1:8000/api/health` |
 | **Swagger / OpenAPI Docs** | `http://127.0.0.1:8000/docs` |
 
 ---
 
-## 8. Running Tests & Production Build
+## 4. Testing, Lint & Production Build
 
-### Backend Offline Test Suite (No live DB or Firebase needed)
 ```powershell
-cd Backend
-venv\Scripts\activate
-python -m pytest tests -v
-```
+# Backend offline test suite (no live DB or Firebase required)
+cd D:\ClaimSync\ClaimSync\Backend
+.\venv\Scripts\pytest.exe tests -v
 
-### Frontend Production Build
-```powershell
-cd Frontend\react-frontend
+# Frontend ESLint & production build
+cd D:\ClaimSync\ClaimSync\Frontend\react-frontend
+npm run lint
 npm run build
 ```
 
 ---
 
-## 9. Common Setup Errors & Solutions
+## 5. OCR & Machine Learning Limitations
 
-| Problem | Cause | Solution |
-| --- | --- | --- |
-| `Activate.ps1 cannot be loaded because running scripts is disabled` | Windows PowerShell execution policy | Run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` or use `venv\Scripts\activate.bat` in `cmd`. |
-| `DATABASE_URL must use the 'postgresql+psycopg://' driver prefix` | Wrong scheme (e.g. `postgres://` or `postgresql://`) | Update `DATABASE_URL` in `Backend\.env` to start with `postgresql+psycopg://`. |
-| `connection refused` / `password authentication failed` | PostgreSQL service stopped, wrong port, or wrong password | Start the PostgreSQL service in `services.msc`, verify port `5432`, and check your password in `Backend\.env`. |
-| `HTTP 503: FIREBASE_CREDENTIALS_PATH is not set` | Missing local service-account JSON | Place `firebase-service-account.json` in `Backend\`, set `FIREBASE_CREDENTIALS_PATH` in `Backend\.env`, and restart uvicorn. |
-| `HTTP 503: System roles are not seeded yet` | Lookups not seeded after table creation | Run `python -m scripts.seed_lookups` inside `Backend\` with `venv` active. |
-| `ocr_status = FAILED` (`Tesseract` or `Poppler` not found) | OCR binary not on `PATH` or wrong `.env` path | Install Tesseract OCR / Poppler, verify exact `tesseract.exe` & `Library\bin` paths in `Backend\.env`, and restart uvicorn. |
-| Browser CORS error | Frontend origin missing from `CORS_ORIGINS` | Ensure `CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173` in `Backend\.env` and restart uvicorn. |
-| `Errno 10048` / port `8000` or `5173` already in use | Previous server process still running | Stop the existing process or launch on another port (and update `VITE_API_URL` / `CORS_ORIGINS` accordingly). |
-| `User profile is not synced` (`404` on `/api/auth/me`) | Existing Firebase user has not synced to PostgreSQL yet | Sign in through the Login page (which auto-calls `POST /api/auth/register` as `CLAIMANT`). |
-| `vite` / `npm` command errors | Dependencies not installed or wrong directory | Run `npm install` inside `Frontend\react-frontend` (not the repo root). |
+- **Synthetic academic dataset:** `Backend/ml_artifacts/doc_classifier.joblib` (TF-IDF + LogisticRegression) is trained on a curated synthetic corpus of **72 samples** (`54` train / `18` test across 6 classes) via `Backend/scripts/train_classifier.py`. Evaluation metrics in `Backend/ml_artifacts/evaluation_report.json` reflect that small synthetic split and **must not** be presented as real-world production accuracy.
+- **No autonomous claim decisions:** OCR extraction and ML classification act strictly as decision support. Human reviewers (`VERIFIER`, `CLAIMS_OFFICER`) review flags and recommend actions; only `ADMIN` and `SUPER_ADMIN` can record `APPROVED`, `REJECTED`, or `SETTLED`.
+- **External binary dependency:** If Tesseract OCR or Poppler is unavailable, uploads still succeed and persist `ocr_status = 'FAILED'` with a clear error message rather than fabricating OCR text.
+- **Synthetic demo documents:** Use only watermarked files from `Backend/demo_docs/` during demonstrations.
 
 ---
 
-## Security & Demo Notes
+## 6. Academic Demonstration Sequence
 
-- **Never commit** `Backend\.env`, `firebase-service-account.json`, `Backend\venv\`, `Frontend\react-frontend\node_modules\`, or uploaded customer files under `Backend\uploads\`.
-- `Backend\demo_docs\` contains **synthetic watermarked documents** marked `"SYNTHETIC DEMO — NOT A VALID LEGAL DOCUMENT"` for safe demonstration and OCR testing.
-- `scikit-learn` evaluation metrics reported in **Reports & Analytics** (`Backend\ml_artifacts\evaluation_report.json`) come from a small curated synthetic academic corpus and should not be presented as real-world insurance accuracy.
-- **Note on System Settings:** The approved 15-table schema does not include a `system_settings` table; `GET/PUT /api/settings` is `ADMIN`-only and stores preferences in server memory for the current session.
+1. **Login as `SUPER_ADMIN`** — Show System Administration dashboard, `Admin & Users`, `SYSTEM` vs `OPERATIONAL` settings, and Audit Log.
+2. **Demonstrate User & Role Management** — Show `SUPER_ADMIN` ability to manage `ADMIN` accounts (and confirm `SUPER_ADMIN` cannot be created over HTTP).
+3. **Login as `ADMIN`** — Show Operational Dashboard, confirm `SUPER_ADMIN` accounts and `SYSTEM` settings are hidden/restricted, assign a `CLAIMS_OFFICER` and `VERIFIER` to a claim, and demonstrate final human decision controls.
+4. **Login as `CLAIMS_OFFICER`** — Show assigned claims only, document review, follow-up request, and recommendation submission (no final approve/reject/settle button).
+5. **Login as `VERIFIER`** — Show assigned verification tasks only, document inspection, OCR re-run, and human review submission (no upload or decision controls).
+6. **Login as `CLAIMANT`** — Show `My Dashboard`, `My Policies`, `My Claims`, direct URL restriction on `/users` and `/settings`, and ownership isolation.
+7. **Demonstrate OCR & Document Classification** — Upload a synthetic file from `Backend/demo_docs/` and inspect OCR confidence, classification label, extracted fields, and duplicate/mismatch flags.
+8. **Review Audit Logs & Claim Status History** — Confirm every privileged action, recommendation, verification review, assignment, and decision is recorded without secrets.
+
+---
+
+## Security Notes
+
+- Never commit `Backend/.env`, `firebase-service-account.json`, `Backend/venv/`, `Frontend/react-frontend/node_modules/`, `Backend/uploads/`, or `.dump` backups.
+- For production deployment, create a least-privilege PostgreSQL role with `SELECT, INSERT` only on `audit_logs` (commented at the bottom of `001_phase1_five_role_rbac_up.sql`).
