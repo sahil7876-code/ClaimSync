@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiDownloadFile, apiFetch } from "../api";
 import { useAuth } from "../context/useAuth";
@@ -25,6 +25,10 @@ function Documents() {
   const [documentTypes, setDocumentTypes] = useState([]);
   const [documents, setDocuments] = useState([]);
   const [selectedDocDetail, setSelectedDocDetail] = useState(null);
+  const [inspectingDocId, setInspectingDocId] = useState(null);
+  const [inspectError, setInspectError] = useState("");
+  const inspectRequestIdRef = useRef(0);
+  const detailPanelRef = useRef(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -250,28 +254,58 @@ function Documents() {
     }
   }
 
+  useEffect(() => {
+    if (selectedDocDetail && detailPanelRef.current?.scrollIntoView) {
+      detailPanelRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [selectedDocDetail]);
+
   async function handleInspect(doc) {
+    if (inspectingDocId === doc.id) return;
+    const requestId = inspectRequestIdRef.current + 1;
+    inspectRequestIdRef.current = requestId;
     setError("");
+    setInspectError("");
+    setInspectingDocId(doc.id);
     try {
       const detail = await apiFetch(`/api/documents/${doc.id}`);
+      if (inspectRequestIdRef.current !== requestId) return;
+      if (!detail || !detail.document) {
+        setSelectedDocDetail(null);
+        setInspectError("Document OCR details could not be loaded (empty response from server).");
+        return;
+      }
       setSelectedDocDetail(detail);
     } catch (err) {
-      setError(err.message);
+      if (inspectRequestIdRef.current !== requestId) return;
+      setSelectedDocDetail(null);
+      setInspectError(err.message || "Failed to load OCR details for this document.");
+    } finally {
+      if (inspectRequestIdRef.current === requestId) {
+        setInspectingDocId(null);
+      }
     }
   }
 
   async function handleRetryOcr(docId) {
+    if (retryingOcr) return;
     setError("");
+    setInspectError("");
     setNotice("");
     setRetryingOcr(true);
     try {
-      await apiFetch(`/api/documents/${docId}/ocr`, { method: "POST" });
+      const ocrRes = await apiFetch(`/api/documents/${docId}/ocr`, { method: "POST" });
       const detail = await apiFetch(`/api/documents/${docId}`);
-      setSelectedDocDetail(detail);
-      setNotice(`OCR re-executed (${formatOcrBadge(detail.document.ocr_status)}).`);
+      if (detail?.document) {
+        setSelectedDocDetail(detail);
+      }
+      const statusVal = detail?.document?.ocr_status || ocrRes?.ocr_status;
+      setNotice(
+        `OCR ${statusVal === "COMPLETED" ? "completed" : "re-executed"} (${formatOcrBadge(statusVal)}).`
+      );
       await loadDocuments();
     } catch (err) {
-      setError(err.message);
+      setInspectError(err.message || "Failed to execute OCR for this document.");
     } finally {
       setRetryingOcr(false);
     }
@@ -535,8 +569,14 @@ function Documents() {
                     <td>
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                         {isStaff && (
-                          <button type="button" className="btn" onClick={() => handleInspect(doc)}>
-                            Inspect OCR
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={inspectingDocId === doc.id}
+                            aria-busy={inspectingDocId === doc.id}
+                            onClick={() => handleInspect(doc)}
+                          >
+                            {inspectingDocId === doc.id ? "Loading OCR..." : "Inspect OCR"}
                           </button>
                         )}
                         <button type="button" className="btn" onClick={() => handleDownload(doc)}>
@@ -573,8 +613,22 @@ function Documents() {
         </div>
       </section>
 
+      {isStaff && inspectError && (
+        <div className="notice" role="alert" style={{ marginTop: 16 }}>
+          <strong>Inspect OCR Error:</strong> {inspectError}
+        </div>
+      )}
+
+      {isStaff && inspectingDocId !== null && !selectedDocDetail && (
+        <section className="panel" style={{ marginTop: 16 }} aria-live="polite">
+          <p className="muted" style={{ margin: 0 }}>
+            Loading OCR details, extracted fields, and verification results...
+          </p>
+        </section>
+      )}
+
       {isStaff && selectedDocDetail && (
-        <section className="panel" style={{ marginTop: 16 }}>
+        <section className="panel" ref={detailPanelRef} style={{ marginTop: 16 }}>
           <div className="page-head">
             <div>
               <h2>
@@ -592,16 +646,22 @@ function Documents() {
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               {isStaff &&
-                ["FAILED", "UNREADABLE"].includes(
-                  selectedDocDetail.document.ocr_status
-                ) && (
+                (!selectedDocDetail.latest_ocr ||
+                  ["PENDING", "FAILED", "UNREADABLE"].includes(
+                    selectedDocDetail.document.ocr_status
+                  )) && (
                   <button
                     type="button"
                     className="btn"
                     disabled={retryingOcr}
                     onClick={() => handleRetryOcr(selectedDocDetail.document.id)}
                   >
-                    {retryingOcr ? "Retrying OCR..." : "Retry OCR"}
+                    {retryingOcr
+                      ? "Running OCR..."
+                      : !selectedDocDetail.latest_ocr ||
+                          selectedDocDetail.document.ocr_status === "PENDING"
+                        ? "Run OCR"
+                        : "Retry OCR"}
                   </button>
                 )}
               <button
@@ -728,6 +788,16 @@ function Documents() {
             </div>
           )}
 
+          {!selectedDocDetail.latest_ocr && (
+            <div className="notice info" style={{ marginBottom: 12 }}>
+              <strong>No OCR result yet.</strong> OCR has not been executed for this document
+              {selectedDocDetail.document.ocr_status === "PENDING"
+                ? " (status: PENDING)"
+                : ""}
+              . Click <strong>Run OCR</strong> above to extract text and structured fields.
+            </div>
+          )}
+
           {selectedDocDetail.latest_ocr?.error_message && (
             <div className="notice" style={{ marginBottom: 12 }}>
               OCR Error: {selectedDocDetail.latest_ocr.error_message}
@@ -795,7 +865,9 @@ function Documents() {
               >
                 {selectedDocDetail.latest_ocr?.cleaned_text ||
                   selectedDocDetail.latest_ocr?.error_message ||
-                  "No readable OCR text could be extracted from this document."}
+                  (!selectedDocDetail.latest_ocr
+                    ? "OCR has not been run for this document yet. Click 'Run OCR' to extract text."
+                    : "No readable OCR text could be extracted from this document.")}
               </pre>
             </div>
           </div>

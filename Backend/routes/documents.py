@@ -782,6 +782,8 @@ def get_document_detail(
     )
     if doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    if doc.claim is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Parent claim not found.")
     ensure_claim_access(db, current_user, doc.claim)
     return _build_document_detail_payload(db, doc, current_user)
 
