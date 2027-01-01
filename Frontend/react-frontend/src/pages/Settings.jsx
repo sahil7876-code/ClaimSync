@@ -1,11 +1,17 @@
 import { useEffect, useState } from "react";
 import { apiFetch } from "../api";
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "../context/useAuth";
+import { isSuperAdmin } from "../permissions";
 
 function Settings() {
   const { user } = useAuth();
+  const canEditSystem = isSuperAdmin(user?.roleCode);
+
   const [ocrThreshold, setOcrThreshold] = useState("75");
   const [autoFollowupDays, setAutoFollowupDays] = useState("7");
+  const [allowPublicReg, setAllowPublicReg] = useState(true);
+  const [enforceRevoked, setEnforceRevoked] = useState(true);
+  const [maxUploadMb, setMaxUploadMb] = useState("10");
   const [savedNotice, setSavedNotice] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -21,6 +27,18 @@ function Settings() {
         if (data.auto_followup_days != null) {
           setAutoFollowupDays(String(data.auto_followup_days));
         }
+        if (Array.isArray(data.settings)) {
+          const map = Object.fromEntries(data.settings.map((s) => [s.key, s.value]));
+          if (typeof map.allow_public_registration === "boolean") {
+            setAllowPublicReg(map.allow_public_registration);
+          }
+          if (typeof map.enforce_token_revocation === "boolean") {
+            setEnforceRevoked(map.enforce_token_revocation);
+          }
+          if (map.max_upload_size_mb != null) {
+            setMaxUploadMb(String(map.max_upload_size_mb));
+          }
+        }
       })
       .catch((err) => {
         if (active) setError(err.message);
@@ -30,7 +48,7 @@ function Settings() {
     };
   }, []);
 
-  async function handleSave(e) {
+  async function handleSaveOperational(e) {
     e.preventDefault();
     setSavedNotice("");
     setError("");
@@ -43,9 +61,31 @@ function Settings() {
           auto_followup_days: Number(autoFollowupDays),
         }),
       });
-      setSavedNotice(
-        res.message || "Preferences saved for the current server session."
-      );
+      setSavedNotice(res.message || "Operational settings saved to PostgreSQL.");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleSaveSystem(e) {
+    e.preventDefault();
+    setSavedNotice("");
+    setError("");
+    setSaving(true);
+    try {
+      const res = await apiFetch("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          settings: [
+            { key: "allow_public_registration", value: allowPublicReg, scope: "SYSTEM" },
+            { key: "enforce_token_revocation", value: enforceRevoked, scope: "SYSTEM" },
+            { key: "max_upload_size_mb", value: Number(maxUploadMb), scope: "SYSTEM" },
+          ],
+        }),
+      });
+      setSavedNotice(res.message || "System settings saved to PostgreSQL.");
     } catch (err) {
       setError(err.message);
     } finally {
@@ -58,10 +98,11 @@ function Settings() {
       <div className="page-head">
         <div>
           <div className="crumb">ADMINISTRATION / SETTINGS</div>
-          <h1>System Settings</h1>
+          <h1>{canEditSystem ? "System & Operational Settings" : "Operational Settings"}</h1>
           <p className="sub">
-            Configure OCR thresholds, follow-up rules, and inspect your active
-            session.
+            {canEditSystem
+              ? "Manage persistent PostgreSQL operational rules and SUPER_ADMIN system-level configuration."
+              : "Configure operational OCR and follow-up settings. System-level settings require SUPER_ADMIN."}
           </p>
         </div>
       </div>
@@ -78,8 +119,8 @@ function Settings() {
       )}
 
       <div className="grid two-col">
-        <form className="panel" onSubmit={handleSave}>
-          <h2>Claims &amp; OCR Rules</h2>
+        <form className="panel" onSubmit={handleSaveOperational}>
+          <h2>Operational Settings</h2>
           <div className="form-grid">
             <div className="form-group">
               <label htmlFor="ocrThreshold">OCR Confidence Threshold (%)</label>
@@ -114,7 +155,7 @@ function Settings() {
           </div>
           <div style={{ marginTop: 16 }}>
             <button type="submit" className="btn primary" disabled={saving}>
-              {saving ? "Saving..." : "Save Preferences"}
+              {saving ? "Saving..." : "Save Operational Settings"}
             </button>
           </div>
         </form>
@@ -134,13 +175,57 @@ function Settings() {
                 </tr>
                 <tr>
                   <th>Role</th>
-                  <td>{user?.role || "Pending sync"}</td>
+                  <td>{user?.role ? `${user.role} (${user.roleCode})` : "Pending sync"}</td>
                 </tr>
               </tbody>
             </table>
           </div>
         </section>
       </div>
+
+      {canEditSystem && (
+        <form className="panel" style={{ marginTop: 16 }} onSubmit={handleSaveSystem}>
+          <h2>System-Level Configuration (SUPER_ADMIN Only)</h2>
+          <div className="form-grid">
+            <div className="form-group">
+              <label htmlFor="maxUploadMb">Max Upload Size (MB)</label>
+              <input
+                id="maxUploadMb"
+                type="number"
+                min="1"
+                max="50"
+                value={maxUploadMb}
+                onChange={(e) => setMaxUploadMb(e.target.value)}
+              />
+            </div>
+            <div className="form-group" style={{ justifyContent: "center" }}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={allowPublicReg}
+                  onChange={(e) => setAllowPublicReg(e.target.checked)}
+                />{" "}
+                Allow Public Claimant Registration
+              </label>
+            </div>
+            <div className="form-group" style={{ justifyContent: "center" }}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={enforceRevoked}
+                  onChange={(e) => setEnforceRevoked(e.target.checked)}
+                />{" "}
+                Enforce Firebase Token Revocation Checks
+              </label>
+            </div>
+          </div>
+          <div style={{ marginTop: 16 }}>
+            <button type="submit" className="btn primary" disabled={saving}>
+              {saving ? "Saving..." : "Save System Settings"}
+            </button>
+          </div>
+        </form>
+      )}
     </>
   );
 }

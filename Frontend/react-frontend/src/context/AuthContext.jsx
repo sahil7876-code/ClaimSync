@@ -1,8 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { onAuthStateChanged, signOut } from "firebase/auth";
 import { auth } from "../firebase";
+import { AuthContext } from "./useAuth";
 
-const AuthContext = createContext(null);
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 function getInitials(name, email) {
@@ -25,6 +25,8 @@ async function fetchBackendProfile(fbUser) {
     name: fallbackName,
     role: null,
     roleCode: null,
+    isSynced: false,
+    syncError: null,
     initials: getInitials(fallbackName, fbUser.email),
   };
 
@@ -67,11 +69,25 @@ async function fetchBackendProfile(fbUser) {
         name: fullName,
         role: dbUser.role_name || null,
         roleCode: dbUser.role_code || null,
+        isSynced: Boolean(dbUser.role_code),
+        syncError: null,
         initials: getInitials(fullName, dbUser.email || fbUser.email),
       };
+    } else {
+      let detail = `Backend profile sync failed (${res.status}).`;
+      try {
+        const body = await res.json();
+        if (body?.detail) detail = body.detail;
+      } catch {
+        // Keep status-based fallback message
+      }
+      profile = { ...profile, syncError: detail };
     }
   } catch {
-    // Keep Firebase identity cleanly if backend is unreachable.
+    profile = {
+      ...profile,
+      syncError: "Unable to reach the ClaimSync backend API to verify your role.",
+    };
   }
 
   return profile;
@@ -116,5 +132,3 @@ export function AuthProvider({ children }) {
     </AuthContext.Provider>
   );
 }
-
-export const useAuth = () => useContext(AuthContext);

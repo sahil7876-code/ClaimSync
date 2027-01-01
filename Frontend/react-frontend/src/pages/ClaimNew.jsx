@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { apiFetch } from "../api";
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "../context/useAuth";
+import { isStaff as checkIsStaff } from "../permissions";
 
 const STEPS = [
   "01 · Policy",
@@ -38,7 +39,7 @@ const INITIAL_FORM = {
 function ClaimNew() {
   const navigate = useNavigate();
   const { user } = useAuth();
-  const isStaff = ["ADMIN", "CLAIMS_OFFICER", "VERIFIER"].includes(user?.roleCode);
+  const isStaff = checkIsStaff(user?.roleCode);
   const [stepIndex, setStepIndex] = useState(0);
   const [form, setForm] = useState(INITIAL_FORM);
   const [accessiblePolicies, setAccessiblePolicies] = useState([]);
@@ -99,6 +100,8 @@ function ClaimNew() {
     }));
   }, []);
 
+  const currentUserId = user?.id ?? null;
+
   const applyVerifiedPolicy = useCallback((policy, nominees = [], nomErr = "") => {
     const isNewPolicy = !verifiedPolicy || verifiedPolicy.id !== policy.id;
     setVerifiedPolicy(policy);
@@ -108,7 +111,7 @@ function ClaimNew() {
     setNomineeError(nomErr);
 
     const matchingOwn = nominees.filter(
-      (n) => user?.id != null && n.user_id === user.id
+      (n) => currentUserId != null && n.user_id === currentUserId
     );
     // Auto-select ONLY when exactly one nominee record belongs to the authenticated claimant.
     // Never silently select the first nominee when multiple records exist.
@@ -131,7 +134,7 @@ function ClaimNew() {
       nomineeRelation: autoNominee ? autoNominee.relationship_to_insured || "" : "",
       nomineePhone: autoNominee ? autoNominee.phone || "" : "",
     }));
-  }, [verifiedPolicy, user?.id, isStaff]);
+  }, [verifiedPolicy, currentUserId, isStaff]);
 
   const clearVerifiedPolicy = useCallback(() => {
     setVerifiedPolicy(null);
@@ -326,7 +329,9 @@ function ClaimNew() {
     <>
       <div className="page-head">
         <div>
-          <div className="crumb">CLAIMS OPERATIONS / NEW CLAIM</div>
+          <div className="crumb">
+            {isStaff ? "CLAIMS OPERATIONS / NEW CLAIM" : "CLAIMANT PORTAL / NEW CLAIM"}
+          </div>
           <h1>Register New Claim</h1>
           <p className="sub">
             Verify policy details, capture claim particulars, and review before
@@ -416,7 +421,7 @@ function ClaimNew() {
               <label htmlFor="policyholderName">Policyholder Name</label>
               <input
                 id="policyholderName"
-                placeholder="Full name (verified against DB)"
+                placeholder="Full name (verified from policy record)"
                 value={form.policyholderName}
                 readOnly
               />
@@ -545,8 +550,8 @@ function ClaimNew() {
           <div className="form-grid">
             {!verifiedPolicy && (
               <div className="notice" style={{ gridColumn: "1 / -1" }}>
-                Verify a policy in Step 01 first to fetch authorized nominee
-                information from PostgreSQL.
+                Verify a policy in Step 01 first to load your authorized nominee
+                details.
               </div>
             )}
             {verifiedPolicy && nomineeError && (
@@ -598,7 +603,7 @@ function ClaimNew() {
               <label htmlFor="nomineeName">Nominee / Claimant Name</label>
               <input
                 id="nomineeName"
-                placeholder="Fetched from PostgreSQL"
+                placeholder="Loaded from policy record"
                 value={form.nomineeName}
                 readOnly
               />
@@ -607,7 +612,7 @@ function ClaimNew() {
               <label htmlFor="nomineeRelation">Relationship</label>
               <input
                 id="nomineeRelation"
-                placeholder="Fetched from PostgreSQL"
+                placeholder="Loaded from policy record"
                 value={form.nomineeRelation}
                 readOnly
               />
@@ -619,7 +624,7 @@ function ClaimNew() {
                 placeholder={
                   form.nomineeId
                     ? "Not provided on record"
-                    : "Fetched from PostgreSQL"
+                    : "Loaded from policy record"
                 }
                 value={form.nomineePhone}
                 readOnly
@@ -627,9 +632,8 @@ function ClaimNew() {
             </div>
             {verifiedPolicy && form.nomineeId && (
               <div className="notice info" style={{ gridColumn: "1 / -1" }}>
-                Nominee details are verified read-only from PostgreSQL. The
-                backend re-verifies nominee eligibility and policy ownership on
-                submission.
+                Nominee details are loaded read-only from your policy record and
+                verified again when you submit your claim.
               </div>
             )}
           </div>

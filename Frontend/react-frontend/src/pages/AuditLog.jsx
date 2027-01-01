@@ -3,13 +3,18 @@ import { apiFetch } from "../api";
 
 function AuditLog() {
   const [search, setSearch] = useState("");
+  const [sourceFilter, setSourceFilter] = useState("all");
+  const [roleFilter, setRoleFilter] = useState("");
   const [dateFilter, setDateFilter] = useState("");
   const [logs, setLogs] = useState([]);
   const [error, setError] = useState("");
 
   useEffect(() => {
     let active = true;
-    apiFetch("/api/audit-logs")
+    const params = new URLSearchParams();
+    if (sourceFilter) params.set("source", sourceFilter);
+    if (roleFilter) params.set("actor_role", roleFilter);
+    apiFetch(`/api/audit-logs?${params.toString()}`)
       .then((rows) => {
         if (active) setLogs(rows);
       })
@@ -19,7 +24,7 @@ function AuditLog() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [sourceFilter, roleFilter]);
 
   const filteredLogs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -29,7 +34,8 @@ function AuditLog() {
         !q ||
         entry.actor?.toLowerCase().includes(q) ||
         entry.action?.toLowerCase().includes(q) ||
-        entry.target?.toLowerCase().includes(q);
+        entry.target?.toLowerCase().includes(q) ||
+        entry.details?.toLowerCase().includes(q);
       const matchesDate = !dateFilter || entry.dateIso === dateFilter;
       return matchesQuery && matchesDate;
     });
@@ -42,8 +48,8 @@ function AuditLog() {
           <div className="crumb">ADMINISTRATION / AUDIT LOG</div>
           <h1>Audit Log</h1>
           <p className="sub">
-            Immutable trail of claim edits, status changes, and AI-assisted
-            verification runs.
+            Append-only trail of security events, role changes, claim decisions,
+            recommendations, verification reviews, and AI-assisted checks.
           </p>
         </div>
       </div>
@@ -57,10 +63,31 @@ function AuditLog() {
       <div className="toolbar">
         <input
           className="field"
-          placeholder="Search actor, action, or claim ID..."
+          placeholder="Search actor, action, target, or details..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
+        <select
+          className="select"
+          value={sourceFilter}
+          onChange={(e) => setSourceFilter(e.target.value)}
+        >
+          <option value="all">All sources</option>
+          <option value="security">Security &amp; RBAC Audit</option>
+          <option value="claims">Claim Status History</option>
+        </select>
+        <select
+          className="select"
+          value={roleFilter}
+          onChange={(e) => setRoleFilter(e.target.value)}
+        >
+          <option value="">All actor roles</option>
+          <option value="SUPER_ADMIN">SUPER_ADMIN</option>
+          <option value="ADMIN">ADMIN</option>
+          <option value="CLAIMS_OFFICER">CLAIMS_OFFICER</option>
+          <option value="VERIFIER">VERIFIER</option>
+          <option value="CLAIMANT">CLAIMANT</option>
+        </select>
         <input
           className="field"
           type="date"
@@ -75,7 +102,9 @@ function AuditLog() {
             <thead>
               <tr>
                 <th>Timestamp</th>
+                <th>Source</th>
                 <th>Actor</th>
+                <th>Role</th>
                 <th>Action</th>
                 <th>Target</th>
                 <th>Details</th>
@@ -84,7 +113,7 @@ function AuditLog() {
             <tbody>
               {filteredLogs.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="muted">
+                  <td colSpan={7} className="muted">
                     No audit entries available yet.
                   </td>
                 </tr>
@@ -92,7 +121,11 @@ function AuditLog() {
                 filteredLogs.map((entry) => (
                   <tr key={entry.id}>
                     <td>{entry.timestamp?.slice(0, 19).replace("T", " ")}</td>
+                    <td>
+                      <span className="badge">{entry.source || "claims"}</span>
+                    </td>
                     <td>{entry.actor}</td>
+                    <td>{entry.actor_role || "—"}</td>
                     <td>{entry.action}</td>
                     <td>{entry.target}</td>
                     <td>{entry.details || "—"}</td>

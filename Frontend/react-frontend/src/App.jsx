@@ -6,8 +6,15 @@ import {
   useLocation,
 } from "react-router-dom";
 
-import { AuthProvider, useAuth } from "./context/AuthContext";
+import { AuthProvider } from "./context/AuthContext";
+import { useAuth } from "./context/useAuth";
 import DashboardLayout from "./components/DashboardLayout";
+import {
+  ADMIN_ROLES,
+  CLAIM_CREATE_ROLES,
+  ROLES,
+  STAFF_ROLES,
+} from "./permissions";
 
 import Login from "./pages/Login";
 import Dashboard from "./pages/Dashboard";
@@ -41,21 +48,20 @@ function RoleRoute({ allowed, title, children }) {
   const { user, loading } = useAuth();
   if (loading) return null;
   if (!user) return <Navigate to="/login" replace />;
-  if (!allowed.includes(user.roleCode)) {
+  if (!user.roleCode || !allowed.includes(user.roleCode)) {
     return (
       <section className="panel">
         <h1>Access Denied</h1>
         <p className="sub">
-          {title} is restricted to authorized roles. Your current role is{" "}
-          <strong>{user.role || "Unassigned"}</strong>.
+          {user.syncError
+            ? user.syncError
+            : `${title} is restricted to authorized roles. Your current role is ${user.role || "Unassigned"}.`}
         </p>
       </section>
     );
   }
   return children;
 }
-
-const STAFF_ROLES = ["ADMIN", "CLAIMS_OFFICER", "VERIFIER"];
 
 function App() {
   return (
@@ -74,7 +80,14 @@ function App() {
           >
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/claims" element={<Claims />} />
-            <Route path="/claims/new" element={<ClaimNew />} />
+            <Route
+              path="/claims/new"
+              element={
+                <RoleRoute allowed={CLAIM_CREATE_ROLES} title="Register New Claim">
+                  <ClaimNew />
+                </RoleRoute>
+              }
+            />
             <Route path="/claims/:claimId" element={<ClaimDetails />} />
             <Route path="/documents" element={<Documents />} />
             <Route path="/completeness" element={<Completeness />} />
@@ -97,7 +110,7 @@ function App() {
             <Route
               path="/policyholders"
               element={
-                <RoleRoute allowed={STAFF_ROLES} title="Policyholders">
+                <RoleRoute allowed={ADMIN_ROLES} title="Policyholders">
                   <Policyholders />
                 </RoleRoute>
               }
@@ -106,7 +119,7 @@ function App() {
             <Route
               path="/policies/register"
               element={
-                <RoleRoute allowed={["CLAIMANT"]} title="Register Policy">
+                <RoleRoute allowed={[ROLES.CLAIMANT]} title="Register Policy">
                   <RegisterPolicy />
                 </RoleRoute>
               }
@@ -116,7 +129,7 @@ function App() {
             <Route
               path="/analytics"
               element={
-                <RoleRoute allowed={STAFF_ROLES} title="Reports & Analytics">
+                <RoleRoute allowed={ADMIN_ROLES} title="Reports & Analytics">
                   <Analytics />
                 </RoleRoute>
               }
@@ -124,7 +137,7 @@ function App() {
             <Route
               path="/audit"
               element={
-                <RoleRoute allowed={STAFF_ROLES} title="Audit Log">
+                <RoleRoute allowed={ADMIN_ROLES} title="Audit Log">
                   <AuditLog />
                 </RoleRoute>
               }
@@ -132,7 +145,7 @@ function App() {
             <Route
               path="/users"
               element={
-                <RoleRoute allowed={["ADMIN"]} title="User Management">
+                <RoleRoute allowed={ADMIN_ROLES} title="User Management">
                   <Users />
                 </RoleRoute>
               }
@@ -140,7 +153,7 @@ function App() {
             <Route
               path="/settings"
               element={
-                <RoleRoute allowed={["ADMIN"]} title="System Settings">
+                <RoleRoute allowed={ADMIN_ROLES} title="System Settings">
                   <Settings />
                 </RoleRoute>
               }

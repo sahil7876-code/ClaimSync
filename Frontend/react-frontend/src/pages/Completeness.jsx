@@ -1,8 +1,12 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch } from "../api";
+import { useAuth } from "../context/useAuth";
+import { isClaimant as checkIsClaimant } from "../permissions";
 
 function Completeness() {
+  const { user } = useAuth();
+  const isClaimant = checkIsClaimant(user?.roleCode);
   const [claimId, setClaimId] = useState("");
   const [summary, setSummary] = useState({
     score: 0,
@@ -39,15 +43,18 @@ function Completeness() {
     <>
       <div className="page-head">
         <div>
-          <div className="crumb">CLAIMS OPERATIONS / COMPLETENESS</div>
-          <h1>Document Completeness</h1>
+          <div className="crumb">
+            {isClaimant ? "CLAIMANT PORTAL / CHECKLIST" : "CLAIMS OPERATIONS / COMPLETENESS"}
+          </div>
+          <h1>{isClaimant ? "Required Documents Checklist" : "Document Completeness"}</h1>
           <p className="sub">
-            Verify required claim documents and flag missing items before
-            reviewer sign-off.
+            {isClaimant
+              ? "Check which documents are required and see what has been received for your claim."
+              : "Verify required claim documents and flag missing items before reviewer sign-off."}
           </p>
         </div>
         <Link className="btn" to="/documents">
-          Back to Documents
+          {isClaimant ? "Back to My Documents" : "Back to Documents"}
         </Link>
       </div>
 
@@ -71,7 +78,7 @@ function Completeness() {
 
       <div className="grid stats">
         <div className="stat">
-          <div className="label">Completeness Score</div>
+          <div className="label">{isClaimant ? "Checklist Progress" : "Completeness Score"}</div>
           <div className="value">{summary.score}%</div>
           <div className="note">Based on mandatory checklist</div>
         </div>

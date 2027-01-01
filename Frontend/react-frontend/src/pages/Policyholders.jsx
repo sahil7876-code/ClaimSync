@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch } from "../api";
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "../context/useAuth";
+import { canManageMasterData } from "../permissions";
 
 const INITIAL_FORM = {
   full_name: "",
@@ -15,7 +16,7 @@ const INITIAL_FORM = {
 
 function Policyholders() {
   const { user } = useAuth();
-  const isStaff = ["ADMIN", "CLAIMS_OFFICER", "VERIFIER"].includes(user?.roleCode);
+  const isStaff = canManageMasterData(user?.roleCode);
 
   const [search, setSearch] = useState("");
   const [policyholders, setPolicyholders] = useState([]);
@@ -46,7 +47,16 @@ function Policyholders() {
   }, []);
 
   useEffect(() => {
-    loadHolders();
+    let cancelled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (!cancelled) {
+        loadHolders();
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+    };
   }, [loadHolders]);
 
   async function handleCreate(e) {

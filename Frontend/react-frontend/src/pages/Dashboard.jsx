@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "../context/useAuth";
 import { apiFetch } from "../api";
+import { ROLES, isAdmin } from "../permissions";
+import { formatClaimStatus, getClaimStatusBadgeClass } from "../statusLabels";
 
 const EMPTY_MONTHS = ["May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov"];
 
@@ -11,8 +13,37 @@ const DEFAULT_BREAKDOWN = [
   { label: "Under review", percent: 0, color: "#0d9488" },
 ];
 
+const DASHBOARD_COPY = {
+  [ROLES.SUPER_ADMIN]: {
+    crumb: "SYSTEM ADMINISTRATION",
+    title: "Super Admin Dashboard",
+    sub: "System-wide claims oversight, administrative hierarchy, audit visibility, and system configuration.",
+  },
+  [ROLES.ADMIN]: {
+    crumb: "OPERATIONS ADMINISTRATION",
+    title: "Admin Dashboard",
+    sub: "Operational claims management, assignments, employee management, and final human decisions.",
+  },
+  [ROLES.CLAIMS_OFFICER]: {
+    crumb: "CLAIMS REVIEW",
+    title: "Claims Officer Dashboard",
+    sub: "Track claims assigned to you, review documents, and submit recommendations for admin decision.",
+  },
+  [ROLES.VERIFIER]: {
+    crumb: "VERIFICATION DESK",
+    title: "Verifier Dashboard",
+    sub: "Inspect assigned verification tasks, review OCR checks, and submit verification findings.",
+  },
+  [ROLES.CLAIMANT]: {
+    crumb: "CLAIMANT PORTAL",
+    title: "My Dashboard",
+    sub: "Track your policies, submit claims, upload documents, and monitor claim status.",
+  },
+};
+
 function Dashboard() {
   const { user } = useAuth();
+  const roleCode = user?.roleCode || null;
   const firstName = user?.name?.split(/\s+/)[0] || "there";
   const [summary, setSummary] = useState(null);
   const [error, setError] = useState("");
@@ -31,11 +62,54 @@ function Dashboard() {
     };
   }, []);
 
+  const copy = DASHBOARD_COPY[roleCode] || {
+    crumb: "CLAIMSYNC",
+    title: "Dashboard",
+    sub: `Welcome, ${firstName}.`,
+  };
+  const isClaimant = roleCode === ROLES.CLAIMANT;
+
   const stats = [
-    { label: "Total Claims", value: String(summary?.total_claims ?? 0), note: summary ? "" : "Loading..." },
-    { label: "Pending Claims", value: String(summary?.pending_claims ?? 0), note: "Draft / Submitted / Pending docs" },
-    { label: "Under Review", value: String(summary?.under_review_claims ?? 0), note: `${summary?.flagged_claims ?? 0} flagged for attention` },
-    { label: "Completed Claims", value: String(summary?.completed_claims ?? 0), note: "Approved / Rejected / Settled" },
+    {
+      label:
+        roleCode === ROLES.CLAIMS_OFFICER
+          ? "Assigned Claims"
+          : roleCode === ROLES.VERIFIER
+            ? "Assigned Tasks"
+            : isClaimant
+              ? "My Claims"
+              : "Total Claims",
+      value: String(summary?.total_claims ?? 0),
+      note: summary ? "" : "Loading...",
+    },
+    {
+      label: "Pending Claims",
+      value: String(summary?.pending_claims ?? 0),
+      note: isClaimant
+        ? "Draft, submitted, or waiting for documents"
+        : "Draft / Submitted / Pending docs",
+    },
+    {
+      label: "Under Review",
+      value: String(summary?.under_review_claims ?? 0),
+      note: isClaimant
+        ? summary?.claims_with_missing_docs
+          ? `${summary.claims_with_missing_docs} need documents`
+          : "Being reviewed by our team"
+        : `${summary?.flagged_claims ?? 0} flagged for attention`,
+    },
+    {
+      label: isAdmin(roleCode) && summary?.pending_recommendations != null ? "Pending Recommendations" : "Completed Claims",
+      value: String(
+        isAdmin(roleCode) && summary?.pending_recommendations != null
+          ? summary.pending_recommendations
+          : (summary?.completed_claims ?? 0)
+      ),
+      note:
+        isAdmin(roleCode) && summary?.pending_recommendations != null
+          ? `${summary?.completed_claims ?? 0} finalized · ${summary?.total_users ?? 0} total users`
+          : "Approved / Rejected / Settled",
+    },
   ];
 
   const statusBreakdown = summary?.status_breakdown || DEFAULT_BREAKDOWN;
@@ -45,17 +119,29 @@ function Dashboard() {
     <>
       <div className="page-head">
         <div>
-          <div className="crumb">CLAIMS OPERATIONS</div>
-          <h1>Dashboard</h1>
-          <p className="sub">
-            Welcome, {firstName}. Here is your claims operations overview.
-          </p>
+          <div className="crumb">{copy.crumb}</div>
+          <h1>{copy.title}</h1>
+          <p className="sub">Welcome, {firstName}. {copy.sub}</p>
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          {roleCode === ROLES.SUPER_ADMIN && (
+            <Link className="btn primary" to="/users">Manage Admins &amp; Users</Link>
+          )}
+          {roleCode === ROLES.ADMIN && (
+            <Link className="btn primary" to="/users">Manage Users</Link>
+          )}
+          {roleCode === ROLES.CLAIMANT && (
+            <Link className="btn primary" to="/claims/new">＋ Register New Claim</Link>
+          )}
+          {roleCode === ROLES.VERIFIER && (
+            <Link className="btn primary" to="/verification">Open Verification Tasks</Link>
+          )}
         </div>
       </div>
 
-      {error && (
+      {(user?.syncError || error) && (
         <div className="notice" style={{ marginBottom: 16 }}>
-          {error}
+          {user?.syncError || error}
         </div>
       )}
 
@@ -139,7 +225,9 @@ function Dashboard() {
                       <td>{claim.holder}</td>
                       <td>{claim.submitted}</td>
                       <td>
-                        <span className="badge blue">{claim.status}</span>
+                        <span className={getClaimStatusBadgeClass(claim.status)}>
+                          {formatClaimStatus(claim.status, { friendly: isClaimant })}
+                        </span>
                       </td>
                     </tr>
                   ))
@@ -150,21 +238,41 @@ function Dashboard() {
         </section>
 
         <section className="panel">
-          <h2>Quality Snapshot</h2>
+          <h2>{isClaimant ? "Document Progress" : "Quality Snapshot"}</h2>
           <div className="line-item">
             <span className="dot" />
             <div>
-              <strong>Average Completeness: {summary?.completenessAvg ?? "0%"}</strong>
+              <strong>
+                {isClaimant
+                  ? `Required Documents Complete: ${summary?.completenessAvg ?? "0%"}`
+                  : `Average Completeness: ${summary?.completenessAvg ?? "0%"}`}
+              </strong>
               <div className="small muted">Based on required documents per claim type</div>
             </div>
           </div>
-          <div className="line-item">
-            <span className="dot" />
-            <div>
-              <strong>Average OCR Confidence: {summary?.ocrAccuracy ?? "0%"}</strong>
-              <div className="small muted">Decision-support indicator only</div>
+          {isClaimant ? (
+            <div className="line-item">
+              <span className="dot" />
+              <div>
+                <strong>
+                  {summary?.missing_documents_total
+                    ? `${summary.missing_documents_total} document(s) still needed`
+                    : "All uploaded documents are with our team"}
+                </strong>
+                <div className="small muted">
+                  Visit <Link to="/documents">My Documents</Link> to upload or replace files.
+                </div>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="line-item">
+              <span className="dot" />
+              <div>
+                <strong>Average OCR Confidence: {summary?.ocrAccuracy ?? "0%"}</strong>
+                <div className="small muted">Decision-support indicator only</div>
+              </div>
+            </div>
+          )}
         </section>
       </div>
     </>

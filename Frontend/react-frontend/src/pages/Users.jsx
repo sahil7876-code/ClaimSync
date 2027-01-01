@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiFetch } from "../api";
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "../context/useAuth";
+import { ROLES, isSuperAdmin } from "../permissions";
 
 const INITIAL_CREATE_FORM = {
   first_name: "",
   last_name: "",
   email: "",
   phone: "",
-  role_code: "CLAIMANT",
+  role_code: ROLES.CLAIMANT,
   initial_password: "",
 };
 
 function Users() {
   const { user: currentUser } = useAuth();
+  const actorIsSuperAdmin = isSuperAdmin(currentUser?.roleCode);
+
   const [search, setSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("All roles");
   const [users, setUsers] = useState([]);
@@ -25,6 +28,11 @@ function Users() {
   const [createForm, setCreateForm] = useState(INITIAL_CREATE_FORM);
   const [submitting, setSubmitting] = useState(false);
   const [updatingUserId, setUpdatingUserId] = useState(null);
+
+  const assignableRoles = useMemo(
+    () => roles.filter((r) => r.assignable !== false && r.role_code !== ROLES.SUPER_ADMIN),
+    [roles]
+  );
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -49,7 +57,16 @@ function Users() {
   }, []);
 
   useEffect(() => {
-    loadData();
+    let cancelled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (!cancelled) {
+        loadData();
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+    };
   }, [loadData]);
 
   const filteredUsers = useMemo(() => {
@@ -65,11 +82,18 @@ function Users() {
     });
   }, [users, search, roleFilter]);
 
+  function canModifyTarget(member) {
+    if (currentUser?.id === member.id) return false;
+    if (member.role_code === ROLES.SUPER_ADMIN) return false;
+    if (member.role_code === ROLES.ADMIN && !actorIsSuperAdmin) return false;
+    return true;
+  }
+
   async function handleRoleChange(member) {
     const nextRoleCode = pendingRoles[member.id];
     if (!nextRoleCode || nextRoleCode === member.role_code) return;
 
-    const nextRoleObj = roles.find((r) => r.role_code === nextRoleCode);
+    const nextRoleObj = assignableRoles.find((r) => r.role_code === nextRoleCode);
     const label = nextRoleObj ? `${nextRoleObj.role_name} (${nextRoleCode})` : nextRoleCode;
     const confirmed = window.confirm(
       `Change role for ${member.email} from ${member.role_code} to ${label}?`
@@ -92,6 +116,28 @@ function Users() {
       setSuccess(`Updated ${updated.email} to ${updated.role_name} (${updated.role_code}).`);
     } catch (err) {
       setPendingRoles((prev) => ({ ...prev, [member.id]: member.role_code }));
+      setError(err.message);
+    } finally {
+      setUpdatingUserId(null);
+    }
+  }
+
+  async function handleToggleStatus(member) {
+    const nextActive = !member.is_active;
+    const verb = nextActive ? "Activate" : "Deactivate";
+    if (!window.confirm(`${verb} account ${member.email}?`)) return;
+
+    setError("");
+    setSuccess("");
+    setUpdatingUserId(member.id);
+    try {
+      const updated = await apiFetch(`/api/admin/users/${member.id}/status`, {
+        method: "PATCH",
+        body: JSON.stringify({ is_active: nextActive }),
+      });
+      setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+      setSuccess(`${updated.email} is now ${updated.is_active ? "Active" : "Inactive"}.`);
+    } catch (err) {
       setError(err.message);
     } finally {
       setUpdatingUserId(null);
@@ -131,11 +177,14 @@ function Users() {
     <>
       <div className="page-head">
         <div>
-          <div className="crumb">ADMINISTRATION / USERS</div>
-          <h1>User Management</h1>
+          <div className="crumb">
+            {actorIsSuperAdmin ? "SYSTEM ADMINISTRATION / ADMINS & USERS" : "ADMINISTRATION / USERS"}
+          </div>
+          <h1>{actorIsSuperAdmin ? "Admin & User Management" : "User Management"}</h1>
           <p className="sub">
-            Manage registered accounts, assign RBAC roles, and create Firebase-synced
-            ClaimSync users.
+            {actorIsSuperAdmin
+              ? "Manage ADMIN accounts, employees, and claimants. SUPER_ADMIN accounts are provisioned exclusively via CLI bootstrap."
+              : "Manage CLAIMS_OFFICER, VERIFIER, and CLAIMANT accounts. ADMIN and SUPER_ADMIN hierarchy changes require SUPER_ADMIN."}
           </p>
         </div>
         <button
@@ -166,9 +215,8 @@ function Users() {
         <form className="panel" style={{ marginBottom: 16 }} onSubmit={handleCreateUser}>
           <h2>Add User</h2>
           <p className="small muted" style={{ marginBottom: 12 }}>
-            Creates the account in Firebase Authentication and PostgreSQL. No password is
-            stored in PostgreSQL, and no invitation email is sent automatically — users can
-            set or reset their password via &ldquo;Forgot password?&rdquo; on the login page.
+            Creates the account in Firebase Authentication and PostgreSQL. Only roles permitted
+            for your authority level are shown.
           </p>
           <div className="form-grid">
             <div className="form-group">
@@ -226,7 +274,7 @@ function Users() {
                   setCreateForm((prev) => ({ ...prev, role_code: e.target.value }))
                 }
               >
-                {roles.map((r) => (
+                {assignableRoles.map((r) => (
                   <option key={r.role_code} value={r.role_code}>
                     {r.role_name} ({r.role_code})
                   </option>
@@ -298,24 +346,25 @@ function Users() {
                 <th>Change Role</th>
                 <th>Status</th>
                 <th>Last Active</th>
+                <th>Action</th>
               </tr>
             </thead>
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={7} className="muted">
+                  <td colSpan={8} className="muted">
                     Loading users...
                   </td>
                 </tr>
               ) : filteredUsers.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="muted">
+                  <td colSpan={8} className="muted">
                     No matching user accounts found.
                   </td>
                 </tr>
               ) : (
                 filteredUsers.map((member) => {
-                  const isSelf = currentUser?.id === member.id;
+                  const editable = canModifyTarget(member);
                   const selectedRole = pendingRoles[member.id] ?? member.role_code;
                   const changed = selectedRole !== member.role_code;
                   return (
@@ -329,38 +378,56 @@ function Users() {
                         </span>
                       </td>
                       <td>
-                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                          <select
-                            className="select"
-                            value={selectedRole}
-                            disabled={updatingUserId === member.id || isSelf}
-                            onChange={(e) =>
-                              setPendingRoles((prev) => ({
-                                ...prev,
-                                [member.id]: e.target.value,
-                              }))
-                            }
-                            aria-label={`Role for ${member.email}`}
-                          >
-                            {roles.map((r) => (
-                              <option key={r.role_code} value={r.role_code}>
-                                {r.role_name}
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            className="btn"
-                            disabled={!changed || updatingUserId === member.id || isSelf}
-                            onClick={() => handleRoleChange(member)}
-                          >
-                            {updatingUserId === member.id ? "Saving..." : "Save"}
-                          </button>
-                        </div>
+                        {editable ? (
+                          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                            <select
+                              className="select"
+                              value={selectedRole}
+                              disabled={updatingUserId === member.id}
+                              onChange={(e) =>
+                                setPendingRoles((prev) => ({
+                                  ...prev,
+                                  [member.id]: e.target.value,
+                                }))
+                              }
+                              aria-label={`Role for ${member.email}`}
+                            >
+                              {assignableRoles.map((r) => (
+                                <option key={r.role_code} value={r.role_code}>
+                                  {r.role_name}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={!changed || updatingUserId === member.id}
+                              onClick={() => handleRoleChange(member)}
+                            >
+                              {updatingUserId === member.id ? "Saving..." : "Save"}
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="small muted">Protected</span>
+                        )}
                       </td>
                       <td>{member.is_active ? "Active" : "Inactive"}</td>
                       <td>
                         {member.last_login_at ? member.last_login_at.slice(0, 10) : "—"}
+                      </td>
+                      <td>
+                        {editable ? (
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={updatingUserId === member.id}
+                            onClick={() => handleToggleStatus(member)}
+                          >
+                            {member.is_active ? "Deactivate" : "Activate"}
+                          </button>
+                        ) : (
+                          <span className="small muted">—</span>
+                        )}
                       </td>
                     </tr>
                   );

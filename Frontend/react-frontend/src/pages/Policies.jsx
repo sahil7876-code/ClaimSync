@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch } from "../api";
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "../context/useAuth";
+import { canCreateClaims, canManageMasterData, isClaimant as checkIsClaimant } from "../permissions";
 
 const INITIAL_POLICY_FORM = {
   policy_number: "",
@@ -38,8 +39,9 @@ function formatStatusLabel(status) {
 
 function Policies() {
   const { user } = useAuth();
-  const isStaff = ["ADMIN", "CLAIMS_OFFICER", "VERIFIER"].includes(user?.roleCode);
-  const isClaimant = user?.roleCode === "CLAIMANT";
+  const isStaff = canManageMasterData(user?.roleCode);
+  const canRegisterClaim = canCreateClaims(user?.roleCode);
+  const isClaimant = checkIsClaimant(user?.roleCode);
 
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All statuses");
@@ -92,7 +94,16 @@ function Policies() {
   }, [isStaff, form.policyholder_id]);
 
   useEffect(() => {
-    loadPolicies();
+    let cancelled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (!cancelled) {
+        loadPolicies();
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+    };
   }, [loadPolicies]);
 
   async function handleCreatePolicy(e) {
@@ -174,9 +185,11 @@ function Policies() {
               {showForm ? "Close Form" : "＋ Create Policy"}
             </button>
           )}
-          <Link className="btn primary" to="/claims/new">
-            ＋ Register Claim
-          </Link>
+          {canRegisterClaim && (
+            <Link className="btn primary" to="/claims/new">
+              ＋ Register Claim
+            </Link>
+          )}
         </div>
       </div>
 

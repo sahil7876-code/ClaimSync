@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch } from "../api";
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "../context/useAuth";
+import { canCreateFollowups } from "../permissions";
 
 function Followups() {
   const { user } = useAuth();
-  const isStaff = ["ADMIN", "CLAIMS_OFFICER", "VERIFIER"].includes(user?.roleCode);
+  const isStaff = canCreateFollowups(user?.roleCode);
 
   const [search, setSearch] = useState("");
   const [stateFilter, setStateFilter] = useState("All follow-ups");
@@ -27,7 +28,16 @@ function Followups() {
   }, []);
 
   useEffect(() => {
-    loadFollowups();
+    let cancelled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (!cancelled) {
+        loadFollowups();
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+    };
   }, [loadFollowups]);
 
   const filteredFollowups = useMemo(() => {
@@ -73,11 +83,14 @@ function Followups() {
     <>
       <div className="page-head">
         <div>
-          <div className="crumb">CLAIMS OPERATIONS / FOLLOW-UPS</div>
-          <h1>Follow-ups &amp; Pending Actions</h1>
+          <div className="crumb">
+            {isStaff ? "CLAIMS OPERATIONS / FOLLOW-UPS" : "CLAIMANT PORTAL / FOLLOW-UPS"}
+          </div>
+          <h1>{isStaff ? "Follow-ups & Pending Actions" : "My Follow-ups"}</h1>
           <p className="sub">
-            Live missing-document requests, verification flags, and reviewer follow-ups
-            derived from PostgreSQL records.
+            {isStaff
+              ? "Live missing-document requests, verification flags, and reviewer follow-ups."
+              : "Requests and pending action items for your claims."}
           </p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>

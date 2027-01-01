@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiDownloadFile, apiFetch } from "../api";
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "../context/useAuth";
+import { canUploadDocuments, isStaff as checkIsStaff } from "../permissions";
+import { getDocumentStatusBadgeClass } from "../statusLabels";
 
 function formatOcrBadge(status) {
   if (status === "COMPLETED") return "COMPLETED";
@@ -12,7 +14,8 @@ function formatOcrBadge(status) {
 
 function Documents() {
   const { user } = useAuth();
-  const isStaff = ["ADMIN", "CLAIMS_OFFICER", "VERIFIER"].includes(user?.roleCode);
+  const isStaff = checkIsStaff(user?.roleCode);
+  const canUpload = canUploadDocuments(user?.roleCode);
 
   const [claimFilter, setClaimFilter] = useState("");
   const [uploadClaimId, setUploadClaimId] = useState("");
@@ -26,6 +29,10 @@ function Documents() {
   const [error, setError] = useState("");
   const [uploading, setUploading] = useState(false);
   const [retryingOcr, setRetryingOcr] = useState(false);
+  const [deletingDocId, setDeletingDocId] = useState(null);
+  const [replacingDoc, setReplacingDoc] = useState(null);
+  const [replacingBusy, setReplacingBusy] = useState(false);
+  const [lastMismatchAlert, setLastMismatchAlert] = useState(null);
 
   const loadDocuments = useCallback(async () => {
     try {
@@ -43,8 +50,17 @@ function Documents() {
           ocrStatus: d.ocr_status,
           ocrConfidence: d.ocr_confidence,
           clsConfidence: d.classification_confidence,
+          claimMatch: d.claim_match || null,
+          displayStatus: d.display_status || "Under Review",
+          statusMessage: d.status_message || "Your document has been received and is under review.",
+          actionRequired: Boolean(d.action_required),
+          canDelete: Boolean(d.can_delete),
           verificationStatus:
-            [d.is_duplicate ? "Duplicate" : null, d.is_suspicious ? "Suspicious" : null]
+            [
+              d.claim_match?.match_status === "MISMATCH" ? "Mismatch" : null,
+              d.is_duplicate ? "Duplicate" : null,
+              d.is_suspicious ? "Suspicious" : null,
+            ]
               .filter(Boolean)
               .join(", ") || "Pending Review",
           uploadedAt: d.uploaded_at ? d.uploaded_at.slice(0, 10) : "—",
@@ -62,7 +78,16 @@ function Documents() {
   }, []);
 
   useEffect(() => {
-    loadDocuments();
+    let cancelled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (!cancelled) {
+        loadDocuments();
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+    };
   }, [loadDocuments]);
 
   const filteredDocuments = documents.filter((doc) => {
@@ -108,19 +133,120 @@ function Documents() {
       if (isStaff && lastDetail) {
         setSelectedDocDetail(lastDetail);
       }
-      setNotice(
-        `Processed ${files.length} file(s) for ${targetClaim} — OCR: ${
-          lastDetail?.ocr_status ? formatOcrBadge(lastDetail.ocr_status) : "PENDING REVIEW"
-        }.` +
-          (duplicateCount
-            ? ` (${duplicateCount} flagged as duplicate for human review.)`
-            : "")
-      );
+      if (isStaff && lastDetail?.claim_match?.match_status === "MISMATCH") {
+        setLastMismatchAlert({
+          filename: lastDetail.document?.original_filename || files[files.length - 1].name,
+          claimNumber: targetClaim,
+          claimMatch: lastDetail.claim_match,
+        });
+      } else {
+        setLastMismatchAlert(null);
+      }
+      if (isStaff) {
+        setNotice(
+          `Processed ${files.length} file(s) for ${targetClaim} — OCR: ${
+            lastDetail?.ocr_status ? formatOcrBadge(lastDetail.ocr_status) : "PENDING REVIEW"
+          }.` +
+            (duplicateCount
+              ? ` (${duplicateCount} flagged as duplicate for human review.)`
+              : "") +
+            (lastDetail?.claim_match?.match_status === "MISMATCH"
+              ? " WARNING: DOCUMENT-TO-CLAIM MISMATCH detected — human review required."
+              : "")
+        );
+      } else {
+        const msg = lastDetail?.status_message || "Your document has been uploaded and is under review.";
+        setNotice(`Uploaded ${files.length} file(s) for ${targetClaim}. ${msg}`);
+      }
       await loadDocuments();
     } catch (err) {
       setError(err.message);
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function handleDeleteDocument(doc) {
+    if (deletingDocId || replacingBusy) return;
+      const confirmed = window.confirm(
+        isStaff
+          ? `Delete "${doc.name}" from ${doc.claimId}?\n\nThis action is recorded in the audit log and allows you to upload a corrected replacement.`
+          : `Delete "${doc.name}" from ${doc.claimId}?\n\nYou will be able to upload a replacement document afterwards.`
+      );
+      if (!confirmed) return;
+
+      setError("");
+      setNotice("");
+      setDeletingDocId(doc.id);
+      try {
+        const res = await apiFetch(`/api/documents/${doc.id}`, { method: "DELETE" });
+        if (selectedDocDetail?.document?.id === doc.id) {
+          setSelectedDocDetail(null);
+        }
+        if (replacingDoc?.id === doc.id) {
+          setReplacingDoc(null);
+        }
+        setLastMismatchAlert(null);
+        setNotice(
+          isStaff
+            ? `Deleted "${doc.name}" from ${res.claim_number}. Deletion recorded in audit log. You may now upload a corrected replacement.`
+            : `Removed "${doc.name}" from ${res.claim_number}. You can now upload a corrected document.`
+        );
+      await loadDocuments();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setDeletingDocId(null);
+    }
+  }
+
+  async function handleReplaceFileChange(e) {
+    const file = (e.target.files || [])[0];
+    e.target.value = "";
+    if (!file || !replacingDoc || replacingBusy) return;
+
+    const target = replacingDoc;
+    setError("");
+    setNotice("");
+    setReplacingBusy(true);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await apiFetch(`/api/documents/${target.id}/replace`, {
+        method: "POST",
+        body: formData,
+      });
+      if (isStaff) {
+        setSelectedDocDetail(res);
+        if (res?.claim_match?.match_status === "MISMATCH") {
+          setLastMismatchAlert({
+            filename: res.document?.original_filename || file.name,
+            claimNumber: target.claimId,
+            claimMatch: res.claim_match,
+          });
+        } else {
+          setLastMismatchAlert(null);
+        }
+        setReplacingDoc(null);
+        setNotice(
+          `Replaced "${target.name}" with "${res.document?.original_filename || file.name}" on ${target.claimId}. Original upload and replacement history are preserved in the audit log.` +
+            (res?.claim_match?.match_status === "MISMATCH"
+              ? " WARNING: DOCUMENT-TO-CLAIM MISMATCH detected — human review required."
+              : "")
+        );
+      } else {
+        setLastMismatchAlert(null);
+        setReplacingDoc(null);
+        const msg = res?.status_message || "Your updated document has been received and is under review.";
+        setNotice(
+          `Replaced "${target.name}" with "${res.document?.original_filename || file.name}" on ${target.claimId}. ${msg}`
+        );
+      }
+      await loadDocuments();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setReplacingBusy(false);
     }
   }
 
@@ -164,11 +290,18 @@ function Documents() {
     <>
       <div className="page-head">
         <div>
-          <div className="crumb">CLAIMS OPERATIONS / DOCUMENTS</div>
-          <h1>Document Management</h1>
+          <div className="crumb">
+            {isStaff ? "CLAIMS OPERATIONS / DOCUMENTS" : "CLAIMANT PORTAL / MY DOCUMENTS"}
+          </div>
+          <h1>{isStaff ? "Document Management" : "My Documents"}</h1>
+          {!isStaff && (
+            <p className="sub">
+              Upload, review, and replace supporting documents for your claims.
+            </p>
+          )}
         </div>
         <Link className="btn" to="/completeness">
-          Check Completeness
+          {isStaff ? "Check Completeness" : "View Required Checklist"}
         </Link>
       </div>
 
@@ -177,9 +310,78 @@ function Documents() {
           {error}
         </div>
       )}
+      {isStaff && lastMismatchAlert && (
+        <div
+          className="notice"
+          role="alert"
+          style={{
+            marginBottom: 16,
+            background: "#fef2f2",
+            borderColor: "#dc2626",
+            color: "#991b1b",
+          }}
+        >
+          <strong>DOCUMENT-TO-CLAIM MISMATCH</strong> — &ldquo;{lastMismatchAlert.filename}&rdquo;
+          on <strong>{lastMismatchAlert.claimNumber}</strong> scored{" "}
+          <strong>{lastMismatchAlert.claimMatch.claim_match_score}%</strong> Claim Match Score.
+          {(lastMismatchAlert.claimMatch.mismatched_fields || []).length > 0 && (
+            <span>
+              {" "}
+              Mismatched:{" "}
+              <strong>{lastMismatchAlert.claimMatch.mismatched_fields.join(", ")}</strong>.
+            </span>
+          )}{" "}
+          {(lastMismatchAlert.claimMatch.match_reasons || []).join(" ")} Human review required.
+        </div>
+      )}
       {notice && (
         <div className="notice info" style={{ marginBottom: 16 }}>
           {notice}
+        </div>
+      )}
+      {replacingDoc && (
+        <div
+          className="panel"
+          style={{
+            marginBottom: 16,
+            border: "1px solid #2563eb",
+            background: "#eff6ff",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div>
+            <strong>Replacing Document:</strong> {replacingDoc.name} ({replacingDoc.type}) on{" "}
+            <strong>{replacingDoc.claimId}</strong>
+            <div className="small muted">
+              {isStaff
+                ? "The original upload and replacement event will be preserved in the audit log."
+                : "Upload a clearer or corrected copy to replace the previous file."}
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <label className="btn primary" style={{ cursor: replacingBusy ? "wait" : "pointer" }}>
+              {replacingBusy ? "Replacing..." : "Choose Replacement File"}
+              <input
+                type="file"
+                accept=".pdf,.jpg,.jpeg,.png"
+                disabled={replacingBusy}
+                onChange={handleReplaceFileChange}
+                style={{ display: "none" }}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn"
+              disabled={replacingBusy}
+              onClick={() => setReplacingDoc(null)}
+            >
+              Cancel
+            </button>
+          </div>
         </div>
       )}
 
@@ -190,30 +392,36 @@ function Documents() {
           value={claimFilter}
           onChange={(e) => setClaimFilter(e.target.value)}
         />
-        <select
-          className="select"
-          value={uploadClaimId}
-          onChange={(e) => setUploadClaimId(e.target.value)}
-        >
-          <option value="">Select claim for upload...</option>
-          {accessibleClaims.map((c) => (
-            <option key={c.id} value={c.claim_number}>
-              {c.claim_number} — {c.policyholder_name || c.policy_number}
+        {canUpload && (
+          <select
+            className="select"
+            value={uploadClaimId}
+            onChange={(e) => setUploadClaimId(e.target.value)}
+          >
+            <option value="">Select claim for upload...</option>
+            {accessibleClaims.map((c) => (
+              <option key={c.id} value={c.claim_number}>
+                {c.claim_number} — {c.policyholder_name || c.policy_number}
+              </option>
+            ))}
+          </select>
+        )}
+        {canUpload && (
+          <select
+            className="select"
+            value={uploadDocTypeCode}
+            onChange={(e) => setUploadDocTypeCode(e.target.value)}
+          >
+            <option value="">
+              {isStaff ? "Auto-classify (ML)" : "Identify document type automatically"}
             </option>
-          ))}
-        </select>
-        <select
-          className="select"
-          value={uploadDocTypeCode}
-          onChange={(e) => setUploadDocTypeCode(e.target.value)}
-        >
-          <option value="">Auto-classify (ML)</option>
-          {documentTypes.map((dt) => (
-            <option key={dt.id} value={dt.code}>
-              {dt.name}
-            </option>
-          ))}
-        </select>
+            {documentTypes.map((dt) => (
+              <option key={dt.id} value={dt.code}>
+                {dt.name}
+              </option>
+            ))}
+          </select>
+        )}
         <select
           className="select"
           value={typeFilter}
@@ -227,18 +435,30 @@ function Documents() {
           <option>Bank Proof</option>
           <option>Medical Record</option>
         </select>
-        <label className="btn primary" style={{ cursor: "pointer" }}>
-          {uploading ? "Processing PDF/OCR..." : "Upload Files"}
-          <input
-            type="file"
-            multiple
-            accept=".pdf,.jpg,.jpeg,.png"
-            disabled={uploading}
-            onChange={handleFileChange}
-            style={{ display: "none" }}
-          />
-        </label>
+        {canUpload && (
+          <label className="btn primary" style={{ cursor: "pointer" }}>
+            {uploading
+              ? isStaff
+                ? "Processing PDF/OCR..."
+                : "Uploading document..."
+              : "Upload Files"}
+            <input
+              type="file"
+              multiple
+              accept=".pdf,.jpg,.jpeg,.png"
+              disabled={uploading}
+              onChange={handleFileChange}
+              style={{ display: "none" }}
+            />
+          </label>
+        )}
       </div>
+
+      {!isStaff && canUpload && !uploadDocTypeCode && (
+        <p className="small muted" style={{ marginTop: -8, marginBottom: 12 }}>
+          We&apos;ll identify the document type automatically. You can also select it above.
+        </p>
+      )}
 
       <section className="panel">
         <div className="table-wrap">
@@ -247,8 +467,8 @@ function Documents() {
               <tr>
                 <th>Document</th>
                 <th>Claim ID</th>
-                <th>Type</th>
-                <th>OCR / Cls Conf.</th>
+                <th>{isStaff ? "Type" : "Document Type"}</th>
+                {isStaff && <th>OCR / Cls / Match</th>}
                 <th>Status</th>
                 <th>Actions</th>
               </tr>
@@ -256,7 +476,7 @@ function Documents() {
             <tbody>
               {filteredDocuments.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="muted">
+                  <td colSpan={isStaff ? 6 : 5} className="muted">
                     No documents available yet.
                   </td>
                 </tr>
@@ -268,14 +488,52 @@ function Documents() {
                       <Link to={`/claims/${doc.claimId}`}>{doc.claimId}</Link>
                     </td>
                     <td>{doc.type}</td>
+                    {isStaff && (
+                      <td>
+                        {doc.ocrConfidence ?? "—"}% / {doc.clsConfidence ?? "—"}% /{" "}
+                        <strong
+                          style={{
+                            color:
+                              doc.claimMatch?.match_status === "MISMATCH"
+                                ? "#b91c1c"
+                                : "inherit",
+                          }}
+                        >
+                          {doc.claimMatch ? `${doc.claimMatch.claim_match_score}%` : "—"}
+                        </strong>
+                      </td>
+                    )}
                     <td>
-                      {doc.ocrConfidence ?? "—"}% / {doc.clsConfidence ?? "—"}%
+                      {isStaff ? (
+                        <>
+                          {formatOcrBadge(doc.ocrStatus)} · {doc.verificationStatus}
+                          {doc.claimMatch?.match_status === "MISMATCH" && (
+                            <div
+                              className="small"
+                              style={{ color: "#b91c1c", fontWeight: 700, marginTop: 2 }}
+                            >
+                              DOCUMENT-TO-CLAIM MISMATCH
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <span className={getDocumentStatusBadgeClass(doc.displayStatus)}>
+                            {doc.displayStatus}
+                          </span>
+                          {doc.displayStatus === "Needs Attention" && doc.statusMessage && (
+                            <div
+                              className="small"
+                              style={{ color: "#92400e", marginTop: 4, maxWidth: 320 }}
+                            >
+                              {doc.statusMessage}
+                            </div>
+                          )}
+                        </>
+                      )}
                     </td>
                     <td>
-                      {formatOcrBadge(doc.ocrStatus)} · {doc.verificationStatus}
-                    </td>
-                    <td>
-                      <div style={{ display: "flex", gap: 6 }}>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                         {isStaff && (
                           <button type="button" className="btn" onClick={() => handleInspect(doc)}>
                             Inspect OCR
@@ -284,6 +542,27 @@ function Documents() {
                         <button type="button" className="btn" onClick={() => handleDownload(doc)}>
                           Download
                         </button>
+                        {doc.canDelete && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={replacingBusy || deletingDocId === doc.id}
+                              onClick={() => setReplacingDoc(doc)}
+                            >
+                              Replace
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={deletingDocId === doc.id || replacingBusy}
+                              onClick={() => handleDeleteDocument(doc)}
+                              style={{ color: "#b91c1c" }}
+                            >
+                              {deletingDocId === doc.id ? "Deleting..." : "Delete"}
+                            </button>
+                          </>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -360,7 +639,7 @@ function Documents() {
               </div>
             </div>
             <div className="stat">
-              <div className="label">Classification Conf.</div>
+              <div className="label">ML Classification Conf.</div>
               <div className="value">
                 {selectedDocDetail.analysis?.classification_confidence ?? "—"}
                 {selectedDocDetail.analysis?.classification_confidence != null ? "%" : ""}
@@ -369,14 +648,41 @@ function Documents() {
                 Method: {selectedDocDetail.analysis?.classification_method || "—"}
               </div>
             </div>
+            <div
+              className="stat"
+              style={
+                selectedDocDetail.claim_match?.match_status === "MISMATCH"
+                  ? { borderColor: "#dc2626", background: "#fef2f2" }
+                  : undefined
+              }
+            >
+              <div className="label">Claim Match Score</div>
+              <div
+                className="value"
+                style={
+                  selectedDocDetail.claim_match?.match_status === "MISMATCH"
+                    ? { color: "#b91c1c" }
+                    : undefined
+                }
+              >
+                {selectedDocDetail.claim_match
+                  ? `${selectedDocDetail.claim_match.claim_match_score}%`
+                  : "—"}
+              </div>
+              <div className="note">
+                {selectedDocDetail.claim_match?.match_status || "UNVERIFIED"}
+              </div>
+            </div>
             <div className="stat">
               <div className="label">Flags</div>
               <div className="value">
-                {selectedDocDetail.document.is_duplicate
-                  ? "DUPLICATE"
-                  : selectedDocDetail.document.is_suspicious
-                    ? "FLAGGED"
-                    : "CLEAR"}
+                {selectedDocDetail.claim_match?.match_status === "MISMATCH"
+                  ? "MISMATCH"
+                  : selectedDocDetail.document.is_duplicate
+                    ? "DUPLICATE"
+                    : selectedDocDetail.document.is_suspicious
+                      ? "FLAGGED"
+                      : "CLEAR"}
               </div>
               <div className="note">
                 {(selectedDocDetail.analysis?.suspicious_flags || []).join(", ") ||
@@ -394,6 +700,33 @@ function Documents() {
               </div>
             </div>
           </div>
+
+          {selectedDocDetail.claim_match?.match_status === "MISMATCH" && (
+            <div
+              className="notice"
+              role="alert"
+              style={{
+                marginBottom: 12,
+                background: "#fef2f2",
+                borderColor: "#dc2626",
+                color: "#991b1b",
+              }}
+            >
+              <strong>DOCUMENT-TO-CLAIM MISMATCH</strong> (Claim Match Score:{" "}
+              {selectedDocDetail.claim_match.claim_match_score}%)
+              <div className="small" style={{ marginTop: 4 }}>
+                <strong>Mismatched fields:</strong>{" "}
+                {(selectedDocDetail.claim_match.mismatched_fields || []).join(", ") || "None"} ·{" "}
+                <strong>Missing fields:</strong>{" "}
+                {(selectedDocDetail.claim_match.missing_fields || []).join(", ") || "None"}
+              </div>
+              <ul className="small" style={{ marginTop: 4, marginBottom: 0, paddingLeft: 18 }}>
+                {(selectedDocDetail.claim_match.match_reasons || []).map((reason, idx) => (
+                  <li key={idx}>{reason}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {selectedDocDetail.latest_ocr?.error_message && (
             <div className="notice" style={{ marginBottom: 12 }}>

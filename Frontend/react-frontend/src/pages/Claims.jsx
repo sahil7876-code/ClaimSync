@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch } from "../api";
+import { useAuth } from "../context/useAuth";
+import { canCreateClaims, isClaimant as checkIsClaimant } from "../permissions";
+import { formatClaimStatus, getClaimStatusBadgeClass } from "../statusLabels";
 
 function statusGroupFor(status) {
   if (["APPROVED", "REJECTED", "SETTLED"].includes(status)) return "Completed";
@@ -9,6 +12,9 @@ function statusGroupFor(status) {
 }
 
 function Claims() {
+  const { user } = useAuth();
+  const canCreate = canCreateClaims(user?.roleCode);
+  const isClaimant = checkIsClaimant(user?.roleCode);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All statuses");
   const [typeFilter, setTypeFilter] = useState("All claim types");
@@ -71,10 +77,14 @@ function Claims() {
     <>
       <div className="page-head">
         <div>
-          <div className="crumb">CLAIMS OPERATIONS</div>
-          <h1>Claims Management</h1>
+          <div className="crumb">
+            {isClaimant ? "CLAIMANT PORTAL / MY CLAIMS" : "CLAIMS OPERATIONS"}
+          </div>
+          <h1>{isClaimant ? "My Claims" : "Claims Management"}</h1>
           <p className="sub">
-            Review, search and manage submitted life insurance claims.
+            {isClaimant
+              ? "View and track your submitted life insurance claims."
+              : "Review, search and manage submitted life insurance claims."}
           </p>
         </div>
       </div>
@@ -118,9 +128,11 @@ function Claims() {
           value={dateFilter}
           onChange={(e) => setDateFilter(e.target.value)}
         />
-        <Link className="btn primary" to="/claims/new">
-          ＋ Register New Claim
-        </Link>
+        {canCreate && (
+          <Link className="btn primary" to="/claims/new">
+            ＋ Register New Claim
+          </Link>
+        )}
       </div>
 
       <section className="panel">
@@ -133,16 +145,16 @@ function Claims() {
                 <th>Policyholder</th>
                 <th>Claim Type</th>
                 <th>Submitted</th>
-                <th>Assigned Officer</th>
+                {!isClaimant && <th>Assigned Officer</th>}
                 <th>Status</th>
-                <th>Completeness</th>
+                <th>{isClaimant ? "Documents" : "Completeness"}</th>
                 <th />
               </tr>
             </thead>
             <tbody>
               {filteredClaims.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="muted">
+                  <td colSpan={isClaimant ? 8 : 9} className="muted">
                     No claims available yet.
                   </td>
                 </tr>
@@ -154,10 +166,10 @@ function Claims() {
                     <td>{item.policyholder}</td>
                     <td>{item.claimType}</td>
                     <td>{item.submitted}</td>
-                    <td>{item.assignedOfficer}</td>
+                    {!isClaimant && <td>{item.assignedOfficer}</td>}
                     <td>
-                      <span className={item.badgeClass || "badge blue"}>
-                        {item.status}
+                      <span className={getClaimStatusBadgeClass(item.status)}>
+                        {formatClaimStatus(item.status, { friendly: isClaimant })}
                       </span>
                     </td>
                     <td>{item.completeness ?? "0%"}</td>

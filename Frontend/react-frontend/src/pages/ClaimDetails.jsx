@@ -1,25 +1,51 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { apiDownloadFile, apiFetch } from "../api";
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "../context/useAuth";
+import {
+  ROLES,
+  canAssignClaims,
+  canDecideClaims,
+  canRecommendClaims,
+  canUpdateClaimStatus,
+  isStaff as checkIsStaff,
+} from "../permissions";
 
 const TABS = ["Overview", "Documents", "Verification", "Audit History"];
+
+import {
+  formatClaimStatus,
+  getClaimStatusBadgeClass,
+  getDocumentStatusBadgeClass,
+} from "../statusLabels";
 
 function ClaimDetails() {
   const { claimId } = useParams();
   const { user } = useAuth();
+  const roleCode = user?.roleCode;
   const activeClaimId = claimId || "";
 
   const [activeTab, setActiveTab] = useState("Overview");
   const [reviewNote, setReviewNote] = useState("");
+  const [recommendationAction, setRecommendationAction] = useState("APPROVE");
+  const [recommendationNote, setRecommendationNote] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
   const [claimData, setClaimData] = useState(null);
-  const [staffList, setStaffList] = useState([]);
+  const [officerList, setOfficerList] = useState([]);
+  const [verifierList, setVerifierList] = useState([]);
   const [selectedOfficer, setSelectedOfficer] = useState("");
+  const [selectedVerifier, setSelectedVerifier] = useState("");
+  const [deletingDocId, setDeletingDocId] = useState(null);
+  const [replacingDoc, setReplacingDoc] = useState(null);
+  const [replacingBusy, setReplacingBusy] = useState(false);
 
-  const isStaff = ["ADMIN", "CLAIMS_OFFICER", "VERIFIER"].includes(user?.roleCode);
-  const canDecide = ["ADMIN", "CLAIMS_OFFICER"].includes(user?.roleCode);
+  const isStaff = checkIsStaff(roleCode);
+  const canAssign = canAssignClaims(roleCode);
+  const canDecide = canDecideClaims(roleCode);
+  const canRecommend = canRecommendClaims(roleCode);
+  const canChangeStatus = canUpdateClaimStatus(roleCode);
+  const isClaimant = roleCode === ROLES.CLAIMANT;
 
   const loadClaim = useCallback(async () => {
     if (!activeClaimId) return;
@@ -28,10 +54,15 @@ function ClaimDetails() {
       const data = await apiFetch(`/api/claims/${encodeURIComponent(activeClaimId)}`);
       setClaimData(data);
       setSelectedOfficer(data.assigned_officer_id ? String(data.assigned_officer_id) : "");
-      if (isStaff) {
+      setSelectedVerifier(data.assigned_verifier_id ? String(data.assigned_verifier_id) : "");
+      if (canAssign) {
         try {
-          const staff = await apiFetch("/api/admin/staff");
-          setStaffList(staff);
+          const [officers, verifiers] = await Promise.all([
+            apiFetch("/api/admin/staff?role=CLAIMS_OFFICER"),
+            apiFetch("/api/admin/staff?role=VERIFIER"),
+          ]);
+          setOfficerList(officers);
+          setVerifierList(verifiers);
         } catch {
           // Ignore silently if role cannot list staff
         }
@@ -39,10 +70,19 @@ function ClaimDetails() {
     } catch (err) {
       setErrorMessage(err.message);
     }
-  }, [activeClaimId, isStaff]);
+  }, [activeClaimId, canAssign]);
 
   useEffect(() => {
-    loadClaim();
+    let cancelled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (!cancelled) {
+        loadClaim();
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+    };
   }, [loadClaim]);
 
   const claim = claimData
@@ -56,6 +96,10 @@ function ClaimDetails() {
         status: claimData.status,
         completeness: `${Number(claimData.completeness_score || 0).toFixed(0)}%`,
         assignedOfficer: claimData.assigned_officer_name || "Unassigned",
+        assignedVerifier: claimData.assigned_verifier_name || "Unassigned",
+        recommendedAction: claimData.recommended_action || null,
+        recommendedBy: claimData.recommended_by_name || null,
+        recommendationRemarks: claimData.recommendation_remarks || null,
         amount: claimData.claim_amount,
       }
     : {
@@ -67,12 +111,17 @@ function ClaimDetails() {
         status: "Loading...",
         completeness: "0%",
         assignedOfficer: "Unassigned",
+        assignedVerifier: "Unassigned",
+        recommendedAction: null,
+        recommendedBy: null,
+        recommendationRemarks: null,
         amount: "—",
       };
 
   const documents = claimData?.documents || [];
   const verificationChecks = claimData?.verification_results || [];
   const history = claimData?.status_history || [];
+  const isFinalized = ["APPROVED", "REJECTED", "SETTLED"].includes(claim.status);
 
   async function handleStatusUpdate(newStatus) {
     setErrorMessage("");
@@ -94,7 +143,7 @@ function ClaimDetails() {
     }
   }
 
-  async function handleAssignOfficer() {
+  async function handleAssignStaff() {
     setErrorMessage("");
     setStatusMessage("");
     try {
@@ -102,10 +151,31 @@ function ClaimDetails() {
         method: "PATCH",
         body: JSON.stringify({
           assigned_officer_id: selectedOfficer ? Number(selectedOfficer) : null,
+          assigned_verifier_id: selectedVerifier ? Number(selectedVerifier) : null,
           remarks: reviewNote || null,
         }),
       });
-      setStatusMessage("Claim officer assignment updated.");
+      setStatusMessage("Claim assignments updated.");
+      await loadClaim();
+    } catch (err) {
+      setErrorMessage(err.message);
+    }
+  }
+
+  async function handleSubmitRecommendation(e) {
+    e.preventDefault();
+    setErrorMessage("");
+    setStatusMessage("");
+    try {
+      await apiFetch(`/api/claims/${encodeURIComponent(activeClaimId)}/recommend`, {
+        method: "POST",
+        body: JSON.stringify({
+          recommended_action: recommendationAction,
+          remarks: recommendationNote || null,
+        }),
+      });
+      setStatusMessage(`Recommendation submitted (${recommendationAction}). Final decision requires ADMIN or SUPER_ADMIN.`);
+      setRecommendationNote("");
       await loadClaim();
     } catch (err) {
       setErrorMessage(err.message);
@@ -115,7 +185,11 @@ function ClaimDetails() {
   async function handleMarkReviewed(resultId) {
     setErrorMessage("");
     try {
-      await apiFetch(`/api/verification/results/${resultId}/review`, { method: "PATCH" });
+      await apiFetch(`/api/verification/results/${resultId}/review`, {
+        method: "PATCH",
+        body: JSON.stringify({ reviewer_notes: reviewNote || null }),
+      });
+      setReviewNote("");
       await loadClaim();
     } catch (err) {
       setErrorMessage(err.message);
@@ -152,15 +226,87 @@ function ClaimDetails() {
     }
   }
 
+  async function handleDeleteClaimDoc(doc) {
+    if (deletingDocId || replacingBusy) return;
+    const confirmed = window.confirm(
+      isStaff
+        ? `Delete "${doc.original_filename}" from ${claim.claimId}?\n\nThis action is recorded in the audit log and allows you to upload a corrected replacement.`
+        : `Delete "${doc.original_filename}" from ${claim.claimId}?\n\nYou can upload a corrected copy afterwards.`
+    );
+    if (!confirmed) return;
+    setErrorMessage("");
+    setStatusMessage("");
+    setDeletingDocId(doc.id);
+    try {
+      await apiFetch(`/api/documents/${doc.id}`, { method: "DELETE" });
+      if (replacingDoc?.id === doc.id) setReplacingDoc(null);
+      setStatusMessage(
+        isStaff
+          ? `Deleted "${doc.original_filename}". Recorded in audit log.`
+          : `Removed "${doc.original_filename}". You can now upload a corrected copy.`
+      );
+      await loadClaim();
+    } catch (err) {
+      setErrorMessage(err.message);
+    } finally {
+      setDeletingDocId(null);
+    }
+  }
+
+  async function handleReplaceClaimDocFile(e) {
+    const file = (e.target.files || [])[0];
+    e.target.value = "";
+    if (!file || !replacingDoc || replacingBusy) return;
+    const target = replacingDoc;
+    setErrorMessage("");
+    setStatusMessage("");
+    setReplacingBusy(true);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await apiFetch(`/api/documents/${target.id}/replace`, {
+        method: "POST",
+        body: formData,
+      });
+      setReplacingDoc(null);
+      if (isStaff) {
+        setStatusMessage(
+          `Replaced "${target.original_filename}" with "${res.document?.original_filename || file.name}".` +
+            (res?.claim_match?.match_status === "MISMATCH"
+              ? " WARNING: DOCUMENT-TO-CLAIM MISMATCH detected — human review required."
+              : "")
+        );
+      } else {
+        setStatusMessage(
+          `Replaced "${target.original_filename}" with "${res.document?.original_filename || file.name}". ${
+            res?.status_message || "Your updated document has been received and is under review."
+          }`
+        );
+      }
+      await loadClaim();
+    } catch (err) {
+      setErrorMessage(err.message);
+    } finally {
+      setReplacingBusy(false);
+    }
+  }
+
+  const visibleTabs = isClaimant
+    ? TABS.filter((t) => t !== "Verification")
+    : TABS;
+
   return (
     <>
       <div className="page-head">
         <div>
-          <div className="crumb">CLAIMS OPERATIONS / CLAIM DETAILS</div>
+          <div className="crumb">
+            {isClaimant ? "CLAIMANT PORTAL / MY CLAIM" : "CLAIMS OPERATIONS / CLAIM DETAILS"}
+          </div>
           <h1>{claim.claimId}</h1>
           <p className="sub">
-            Decision-support view. Final approval or rejection remains with
-            authorized personnel.
+            {isClaimant
+              ? "View your claim summary, upload or replace documents, and follow updates."
+              : "Decision-support view. Final APPROVED / REJECTED / SETTLED decisions remain strictly with ADMIN and SUPER_ADMIN."}
           </p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
@@ -185,7 +331,7 @@ function ClaimDetails() {
       )}
 
       <div className="tabs" style={{ marginBottom: 16 }}>
-        {TABS.map((tab) => (
+        {visibleTabs.map((tab) => (
           <button
             key={tab}
             type="button"
@@ -228,24 +374,44 @@ function ClaimDetails() {
                     <th>Submitted</th>
                     <td>{claim.submittedDate}</td>
                   </tr>
+                  {isStaff && (
+                    <>
+                      <tr>
+                        <th>Assigned Officer</th>
+                        <td>{claim.assignedOfficer}</td>
+                      </tr>
+                      <tr>
+                        <th>Assigned Verifier</th>
+                        <td>{claim.assignedVerifier}</td>
+                      </tr>
+                    </>
+                  )}
                   <tr>
-                    <th>Assigned Officer</th>
-                    <td>{claim.assignedOfficer}</td>
-                  </tr>
-                  <tr>
-                    <th>Completeness</th>
+                    <th>{isClaimant ? "Documents" : "Completeness"}</th>
                     <td>{claim.completeness}</td>
                   </tr>
                   <tr>
                     <th>Status</th>
                     <td>
-                      <span className="badge blue">{claim.status}</span>
+                      <span className={getClaimStatusBadgeClass(claim.status)}>
+                        {formatClaimStatus(claim.status, { friendly: isClaimant })}
+                      </span>
                     </td>
                   </tr>
+                  {isStaff && claim.recommendedAction && (
+                    <tr>
+                      <th>Officer Recommendation</th>
+                      <td>
+                        <span className="badge">{claim.recommendedAction}</span>{" "}
+                        {claim.recommendedBy ? `by ${claim.recommendedBy}` : ""}
+                        {claim.recommendationRemarks ? ` — ${claim.recommendationRemarks}` : ""}
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
-            {claim.status === "DRAFT" && (
+            {claim.status === "DRAFT" && (isClaimant || canDecide) && (
               <div style={{ marginTop: 12 }}>
                 <button type="button" className="btn primary" onClick={handleSubmitDraft}>
                   Submit Draft Claim
@@ -255,42 +421,60 @@ function ClaimDetails() {
           </section>
 
           <section className="panel">
-            <h2>Reviewer Decision Notes</h2>
-            {canDecide && staffList.length > 0 && (
+            <h2>{isClaimant ? "Claim Progress" : "Review & Workflow Actions"}</h2>
+
+            {canAssign && (
               <div className="form-group" style={{ marginBottom: 12 }}>
-                <label htmlFor="assignOfficer">Assign Officer</label>
-                <div style={{ display: "flex", gap: 8 }}>
+                <label>Assign Officer &amp; Verifier</label>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <select
-                    id="assignOfficer"
                     className="select"
                     value={selectedOfficer}
                     onChange={(e) => setSelectedOfficer(e.target.value)}
+                    aria-label="Assign Claims Officer"
                   >
-                    <option value="">Unassigned</option>
-                    {staffList.map((s) => (
+                    <option value="">Officer: Unassigned</option>
+                    {officerList.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.full_name} ({s.role_code})
+                        {s.full_name} (CLAIMS_OFFICER)
                       </option>
                     ))}
                   </select>
-                  <button type="button" className="btn" onClick={handleAssignOfficer}>
-                    Assign
+                  <select
+                    className="select"
+                    value={selectedVerifier}
+                    onChange={(e) => setSelectedVerifier(e.target.value)}
+                    aria-label="Assign Verifier"
+                  >
+                    <option value="">Verifier: Unassigned</option>
+                    {verifierList.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.full_name} (VERIFIER)
+                      </option>
+                    ))}
+                  </select>
+                  <button type="button" className="btn" onClick={handleAssignStaff}>
+                    Save Assignments
                   </button>
                 </div>
               </div>
             )}
-            <div className="form-group">
-              <label htmlFor="reviewNote">Internal Note / Decision Reason</label>
-              <textarea
-                id="reviewNote"
-                rows={4}
-                placeholder="Add verification notes or decision reason..."
-                value={reviewNote}
-                onChange={(e) => setReviewNote(e.target.value)}
-              />
-            </div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              {isStaff && (
+
+            {isStaff && (
+              <div className="form-group">
+                <label htmlFor="reviewNote">Internal Note / Decision Reason</label>
+                <textarea
+                  id="reviewNote"
+                  rows={3}
+                  placeholder="Add verification notes or decision reason..."
+                  value={reviewNote}
+                  onChange={(e) => setReviewNote(e.target.value)}
+                />
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+              {canChangeStatus && !isFinalized && (
                 <>
                   <button
                     type="button"
@@ -313,35 +497,90 @@ function ClaimDetails() {
                   >
                     Request Info
                   </button>
-                  <button type="button" className="btn" onClick={handleRunVerification}>
-                    Run Verification
-                  </button>
                 </>
               )}
-              {canDecide && (
+              {isStaff && !isFinalized && (
+                <button type="button" className="btn" onClick={handleRunVerification}>
+                  Run Verification
+                </button>
+              )}
+              {canDecide && !isFinalized && (
                 <>
                   <button
                     type="button"
                     className="btn"
                     onClick={() => handleStatusUpdate("APPROVED")}
                   >
-                    Approve (Human)
+                    Approve (Final)
                   </button>
                   <button
                     type="button"
                     className="btn"
                     onClick={() => handleStatusUpdate("REJECTED")}
                   >
-                    Reject (Human)
+                    Reject (Final)
                   </button>
                 </>
               )}
-              {!isStaff && (
-                <p className="small muted">
-                  Status updates and final decisions are performed by authorized claims officers.
-                </p>
+              {canDecide && claim.status === "APPROVED" && (
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => handleStatusUpdate("SETTLED")}
+                >
+                  Mark Settled
+                </button>
               )}
             </div>
+
+            {canRecommend && !isFinalized && claim.status !== "DRAFT" && (
+              <form
+                onSubmit={handleSubmitRecommendation}
+                style={{ marginTop: 16, paddingTop: 12, borderTop: "1px solid #e2e8f0" }}
+              >
+                <h3>Submit Officer Recommendation</h3>
+                <div className="form-grid">
+                  <div className="form-group">
+                    <label htmlFor="recAction">Recommended Action</label>
+                    <select
+                      id="recAction"
+                      value={recommendationAction}
+                      onChange={(e) => setRecommendationAction(e.target.value)}
+                    >
+                      <option value="APPROVE">APPROVE</option>
+                      <option value="REJECT">REJECT</option>
+                      <option value="REQUEST_DOCUMENTS">REQUEST_DOCUMENTS</option>
+                      <option value="ESCALATE">ESCALATE</option>
+                    </select>
+                  </div>
+                  <div className="form-group full">
+                    <label htmlFor="recRemarks">Recommendation Remarks</label>
+                    <textarea
+                      id="recRemarks"
+                      rows={2}
+                      value={recommendationNote}
+                      onChange={(e) => setRecommendationNote(e.target.value)}
+                      placeholder="Summarize rationale for ADMIN / SUPER_ADMIN review..."
+                    />
+                  </div>
+                </div>
+                <button type="submit" className="btn primary" style={{ marginTop: 8 }}>
+                  Submit Recommendation
+                </button>
+              </form>
+            )}
+
+            {isClaimant && (
+              <p className="small muted">
+                Status updates and final decisions are performed by authorized administrators.
+              </p>
+            )}
+            {roleCode === ROLES.VERIFIER && (
+              <p className="small muted" style={{ marginTop: 10 }}>
+                As a Verifier, inspect documents and mark checks reviewed in the Verification tab.
+                Claim status changes and final decisions are restricted to authorized personnel.
+              </p>
+            )}
           </section>
         </div>
       )}
@@ -354,21 +593,65 @@ function ClaimDetails() {
               Open Document Manager
             </Link>
           </div>
+          {replacingDoc && (
+            <div
+              className="notice info"
+              style={{
+                marginBottom: 12,
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+              }}
+            >
+              <span>
+                <strong>Replacing:</strong> {replacingDoc.original_filename} (
+                {replacingDoc.document_type_name || "Unknown"})
+              </span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <label className="btn primary" style={{ cursor: replacingBusy ? "wait" : "pointer" }}>
+                  {replacingBusy ? "Replacing..." : "Choose File"}
+                  <input
+                    type="file"
+                    accept=".pdf,.jpg,.jpeg,.png"
+                    disabled={replacingBusy}
+                    onChange={handleReplaceClaimDocFile}
+                    style={{ display: "none" }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={replacingBusy}
+                  onClick={() => setReplacingDoc(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>Document</th>
-                  <th>Type</th>
-                  <th>OCR Status</th>
-                  <th>Flags</th>
+                  <th>{isStaff ? "Type" : "Document Type"}</th>
+                  {isStaff && (
+                    <>
+                      <th>OCR / Cls / Match</th>
+                      <th>OCR Status</th>
+                      <th>Flags</th>
+                    </>
+                  )}
+                  {!isStaff && <th>Status</th>}
                   <th />
                 </tr>
               </thead>
               <tbody>
                 {documents.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="muted">
+                    <td colSpan={isStaff ? 6 : 4} className="muted">
                       No documents uploaded for this claim yet.
                     </td>
                   </tr>
@@ -377,28 +660,89 @@ function ClaimDetails() {
                     <tr key={doc.id}>
                       <td>{doc.original_filename}</td>
                       <td>{doc.document_type_name || "Unknown"}</td>
-                      <td>{doc.ocr_status}</td>
+                      {isStaff ? (
+                        <>
+                          <td>
+                            {doc.ocr_confidence ?? "—"}% / {doc.classification_confidence ?? "—"}% /{" "}
+                            <strong
+                              style={{
+                                color:
+                                  doc.claim_match?.match_status === "MISMATCH"
+                                    ? "#b91c1c"
+                                    : "inherit",
+                              }}
+                            >
+                              {doc.claim_match ? `${doc.claim_match.claim_match_score}%` : "—"}
+                            </strong>
+                          </td>
+                          <td>{doc.ocr_status}</td>
+                          <td>
+                            {[
+                              doc.claim_match?.match_status === "MISMATCH"
+                                ? "DOCUMENT-TO-CLAIM MISMATCH"
+                                : null,
+                              doc.is_duplicate ? "Duplicate" : null,
+                              doc.is_suspicious ? "Suspicious" : null,
+                            ]
+                              .filter(Boolean)
+                              .join(", ") || "None"}
+                          </td>
+                        </>
+                      ) : (
+                        <td>
+                          <span
+                            className={getDocumentStatusBadgeClass(
+                              doc.display_status || "Under Review"
+                            )}
+                          >
+                            {doc.display_status || "Under Review"}
+                          </span>
+                          {doc.display_status === "Needs Attention" && doc.status_message && (
+                            <div
+                              className="small"
+                              style={{ color: "#92400e", marginTop: 4, maxWidth: 320 }}
+                            >
+                              {doc.status_message}
+                            </div>
+                          )}
+                        </td>
+                      )}
                       <td>
-                        {[
-                          doc.is_duplicate ? "Duplicate" : null,
-                          doc.is_suspicious ? "Suspicious" : null,
-                        ]
-                          .filter(Boolean)
-                          .join(", ") || "None"}
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() =>
-                            apiDownloadFile(
-                              `/api/documents/${doc.id}/download`,
-                              doc.original_filename
-                            ).catch((err) => setErrorMessage(err.message))
-                          }
-                        >
-                          Download
-                        </button>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              apiDownloadFile(
+                                `/api/documents/${doc.id}/download`,
+                                doc.original_filename
+                              ).catch((err) => setErrorMessage(err.message))
+                            }
+                          >
+                            Download
+                          </button>
+                          {doc.can_delete && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={replacingBusy || deletingDocId === doc.id}
+                                onClick={() => setReplacingDoc(doc)}
+                              >
+                                Replace
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={deletingDocId === doc.id || replacingBusy}
+                                onClick={() => handleDeleteClaimDoc(doc)}
+                                style={{ color: "#b91c1c" }}
+                              >
+                                {deletingDocId === doc.id ? "Deleting..." : "Delete"}
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -409,7 +753,7 @@ function ClaimDetails() {
         </section>
       )}
 
-      {activeTab === "Verification" && (
+      {!isClaimant && activeTab === "Verification" && (
         <section className="panel">
           <h2>AI &amp; Field Verification (Decision-Support Only)</h2>
           <div className="table-wrap">
@@ -421,13 +765,13 @@ function ClaimDetails() {
                   <th>Actual</th>
                   <th>Scores (OCR / Cls / Sim / Ver)</th>
                   <th>Outcome</th>
-                  {isStaff && <th>Review</th>}
+                  <th>Review</th>
                 </tr>
               </thead>
               <tbody>
                 {verificationChecks.length === 0 ? (
                   <tr>
-                    <td colSpan={isStaff ? 6 : 5} className="muted">
+                    <td colSpan={6} className="muted">
                       No verification results available yet.
                     </td>
                   </tr>
@@ -442,21 +786,21 @@ function ClaimDetails() {
                         {row.similarity_score ?? "—"} / {row.verification_confidence ?? "—"}
                       </td>
                       <td>{row.verification_status}</td>
-                      {isStaff && (
-                        <td>
-                          {row.is_human_reviewed ? (
-                            <span className="badge blue">Reviewed</span>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn"
-                              onClick={() => handleMarkReviewed(row.id)}
-                            >
-                              Mark Reviewed
-                            </button>
-                          )}
-                        </td>
-                      )}
+                      <td>
+                        {row.is_human_reviewed ? (
+                          <span className="badge blue">
+                            Reviewed{row.reviewer_notes ? `: ${row.reviewer_notes}` : ""}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => handleMarkReviewed(row.id)}
+                          >
+                            Mark Reviewed
+                          </button>
+                        )}
+                      </td>
                     </tr>
                   ))
                 )}
@@ -477,10 +821,11 @@ function ClaimDetails() {
                 <span className="dot" />
                 <div>
                   <strong>
-                    {entry.action} {entry.is_ai_note ? "(AI Note)" : ""}
+                    {entry.action} {!isClaimant && entry.is_ai_note ? "(AI Note)" : ""}
                   </strong>
                   <div className="small muted">
-                    {entry.changed_by_name} · {entry.actor_role || "SYSTEM"} ·{" "}
+                    {entry.changed_by_name}
+                    {entry.actor_role ? ` · ${entry.actor_role}` : ""} ·{" "}
                     {entry.created_at?.slice(0, 19).replace("T", " ")}
                     {entry.remarks ? ` — ${entry.remarks}` : ""}
                   </div>

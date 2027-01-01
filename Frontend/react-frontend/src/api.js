@@ -2,6 +2,33 @@ import { auth } from "./firebase";
 
 export const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
+export function formatApiErrorDetail(errBody, fallback) {
+  if (!errBody || typeof errBody !== "object") return fallback;
+  if (typeof errBody.detail === "string" && errBody.detail.trim()) {
+    return errBody.detail.trim();
+  }
+  if (Array.isArray(errBody.detail) && errBody.detail.length > 0) {
+    const parts = errBody.detail
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (!item || typeof item !== "object") return "";
+        const msg = typeof item.msg === "string" ? item.msg.trim() : "";
+        const rawLoc = Array.isArray(item.loc)
+          ? item.loc.filter((seg, idx) => !(idx === 0 && ["body", "query", "path"].includes(seg)))
+          : [];
+        const field = rawLoc.length > 0 ? rawLoc.join(".") : "";
+        if (field && msg) return `${field}: ${msg}`;
+        return msg || field;
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join("; ");
+  }
+  if (typeof errBody.message === "string" && errBody.message.trim()) {
+    return errBody.message.trim();
+  }
+  return fallback;
+}
+
 export async function apiFetch(path, options = {}) {
   const fbUser = auth.currentUser;
   const headers = new Headers(options.headers || {});
@@ -24,7 +51,7 @@ export async function apiFetch(path, options = {}) {
     let detail = `Request failed (${res.status})`;
     try {
       const errBody = await res.json();
-      detail = errBody.detail || errBody.message || detail;
+      detail = formatApiErrorDetail(errBody, detail);
     } catch {
       // Keep fallback message when response body is not JSON
     }
