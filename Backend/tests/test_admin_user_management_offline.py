@@ -22,7 +22,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import main as main_module  # noqa: E402
 from database import get_db  # noqa: E402
-from models import Role, User, utc_now  # noqa: E402
+from models import AuditLog, Role, User, utc_now  # noqa: E402
 from routes import admin as admin_routes  # noqa: E402
 from services import firebase_auth  # noqa: E402
 
@@ -58,7 +58,10 @@ class FakeQuery:
                 continue
             col_name = criterion.left.name
             op_name = getattr(criterion.operator, "__name__", "")
-            if op_name == "is_":
+            if op_name == "ne":
+                expected = criterion.right.value
+                rows = [r for r in rows if getattr(r, col_name) != expected]
+            elif op_name == "is_":
                 right_cls = criterion.right.__class__.__name__
                 expected = True if right_cls == "True_" else (False if right_cls == "False_" else None)
                 rows = [r for r in rows if getattr(r, col_name) is expected]
@@ -90,7 +93,9 @@ class FakeAdminDB:
             Role(id=2, role_code="CLAIMS_OFFICER", role_name="Claims Officer", description="Officer"),
             Role(id=3, role_code="VERIFIER", role_name="Verifier", description="Verifier"),
             Role(id=4, role_code="CLAIMANT", role_name="Claimant", description="Claimant"),
+            Role(id=5, role_code="SUPER_ADMIN", role_name="Super Admin", description="Super Admin"),
         ]
+        self.audit_logs: list[AuditLog] = []
         now = utc_now()
         self.users = [
             User(
@@ -102,6 +107,19 @@ class FakeAdminDB:
                 full_name="Admin One",
                 role_id=1,
                 role=self.roles[0],
+                is_active=True,
+                created_at=now,
+                updated_at=now,
+            ),
+            User(
+                id=5,
+                firebase_uid="uid-super",
+                email="super1@example.com",
+                first_name="Super",
+                last_name="One",
+                full_name="Super One",
+                role_id=5,
+                role=self.roles[4],
                 is_active=True,
                 created_at=now,
                 updated_at=now,
@@ -146,13 +164,15 @@ class FakeAdminDB:
                 updated_at=now,
             ),
         ]
-        self._next_id = 5
+        self._next_id = 6
 
     def query(self, model: type[Any]) -> FakeQuery:
         if model is Role:
             return FakeQuery(self.roles)
         if model is User:
             return FakeQuery(self.users)
+        if model is AuditLog:
+            return FakeQuery(self.audit_logs)
         raise AssertionError(f"Unexpected query model: {model}")
 
     def add(self, obj: Any) -> None:
@@ -160,6 +180,12 @@ class FakeAdminDB:
             obj.id = self._next_id
             self._next_id += 1
             self.users.append(obj)
+        elif isinstance(obj, AuditLog):
+            obj.id = len(self.audit_logs) + 1
+            self.audit_logs.append(obj)
+
+    def flush(self) -> None:
+        return None
 
     def commit(self) -> None:
         if self.fail_on_commit:
@@ -167,7 +193,7 @@ class FakeAdminDB:
 
     def rollback(self) -> None:
         self.rolled_back = True
-        if self.users and self.users[-1].id >= 5:
+        if self.users and self.users[-1].id >= 6:
             self.users.pop()
 
     def refresh(self, _obj: Any) -> None:
@@ -176,6 +202,7 @@ class FakeAdminDB:
 
 def _make_client(db: FakeAdminDB, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     tokens = {
+        "tok-super": {"uid": "uid-super", "email": "super1@example.com"},
         "tok-admin": {"uid": "uid-admin", "email": "admin1@example.com"},
         "tok-claimant": {"uid": "uid-claimant", "email": "claimant1@example.com"},
         "tok-officer": {"uid": "uid-officer", "email": "officer1@example.com"},
@@ -234,6 +261,7 @@ def test_unauthenticated_user_management_returns_401(monkeypatch):
 def test_admin_list_search_and_roles(monkeypatch):
     db = FakeAdminDB()
     with _make_client(db, monkeypatch) as c:
+        # ADMIN sees only non-SUPER_ADMIN roles and non-SUPER_ADMIN users
         roles = c.get("/api/admin/roles", headers=_hdr("tok-admin"))
         assert roles.status_code == 200
         assert [r["role_code"] for r in roles.json()] == [
@@ -242,10 +270,16 @@ def test_admin_list_search_and_roles(monkeypatch):
             "VERIFIER",
             "CLAIMANT",
         ]
-
+        # SUPER_ADMIN is excluded from ADMIN's user listing
         all_users = c.get("/api/admin/users", headers=_hdr("tok-admin"))
         assert all_users.status_code == 200
         assert len(all_users.json()) == 4
+        assert all(u["role_code"] != "SUPER_ADMIN" for u in all_users.json())
+
+        # SUPER_ADMIN sees all 5 users
+        sa_users = c.get("/api/admin/users", headers=_hdr("tok-super"))
+        assert sa_users.status_code == 200
+        assert len(sa_users.json()) == 5
 
         searched = c.get("/api/admin/users?search=officer1", headers=_hdr("tok-admin"))
         assert searched.status_code == 200
@@ -341,7 +375,7 @@ def test_admin_create_user_firebase_failure_and_db_rollback(monkeypatch):
             ).status_code
             == 503
         )
-        assert len(db1.users) == 4
+        assert len(db1.users) == 5
 
     # Case 2: Unexpected Firebase failure -> 502
     db2 = FakeAdminDB()
@@ -359,7 +393,7 @@ def test_admin_create_user_firebase_failure_and_db_rollback(monkeypatch):
             ).status_code
             == 502
         )
-        assert len(db2.users) == 4
+        assert len(db2.users) == 5
 
     # Case 3: DB failure AFTER Firebase user created -> rolls back Firebase user!
     db3 = FakeAdminDB(fail_on_commit=True)
@@ -399,14 +433,14 @@ def test_role_update_prevents_self_demotion_and_last_admin_removal(monkeypatch):
             == 400
         )
 
-        # Self-demotion blocked
+        # Self-role change blocked (403)
         r_self = c.patch(
             "/api/admin/users/1/role",
             headers=_hdr("tok-admin"),
             json={"role_code": "CLAIMANT"},
         )
-        assert r_self.status_code == 400
-        assert "own ADMIN role" in r_self.json()["detail"]
+        assert r_self.status_code == 403
+        assert "own role" in r_self.json()["detail"]
 
         # Self-deactivation blocked
         assert (
@@ -418,17 +452,27 @@ def test_role_update_prevents_self_demotion_and_last_admin_removal(monkeypatch):
             == 400
         )
 
-        # Promote user 2 to ADMIN, then verify demoting user 2 works since user 1 remains ADMIN
+        # ADMIN cannot promote user 2 to ADMIN (403)
+        assert (
+            c.patch(
+                "/api/admin/users/2/role",
+                headers=_hdr("tok-admin"),
+                json={"role_code": "ADMIN"},
+            ).status_code
+            == 403
+        )
+
+        # SUPER_ADMIN promotes user 2 to ADMIN, then demotes user 2 (user 1 remains ADMIN)
         r_prom = c.patch(
             "/api/admin/users/2/role",
-            headers=_hdr("tok-admin"),
+            headers=_hdr("tok-super"),
             json={"role_code": "ADMIN"},
         )
         assert r_prom.status_code == 200 and r_prom.json()["role_code"] == "ADMIN"
 
         r_dem = c.patch(
             "/api/admin/users/2/role",
-            headers=_hdr("tok-admin"),
+            headers=_hdr("tok-super"),
             json={"role_code": "CLAIMS_OFFICER"},
         )
         assert r_dem.status_code == 200 and r_dem.json()["role_code"] == "CLAIMS_OFFICER"

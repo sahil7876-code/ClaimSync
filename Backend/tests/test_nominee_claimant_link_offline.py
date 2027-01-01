@@ -19,7 +19,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import main as main_module  # noqa: E402
 from database import get_db  # noqa: E402
-from models import Nominee, Policy, Role, User, utc_now  # noqa: E402
+from models import AuditLog, Nominee, Policy, Role, User, utc_now  # noqa: E402
 
 
 class _NomQuery:
@@ -91,6 +91,7 @@ class _NomDB:
             Policy(id=5, policy_number="LIC-TEST-001", policyholder_id=1, plan_name="Plan", policy_type="Whole Life Plan", sum_assured=Decimal("1000000"), start_date=date(2020, 1, 1), status="ACTIVE", created_at=now, updated_at=now),
         ]
         self.nominees: list[Nominee] = []
+        self.audit_logs: list[AuditLog] = []
         self._next_id = 1
 
     def query(self, entity: Any) -> _NomQuery:
@@ -103,6 +104,7 @@ class _NomDB:
                 User: self.users,
                 Policy: self.policies,
                 Nominee: self.nominees,
+                AuditLog: self.audit_logs,
             }[model]
         )
 
@@ -111,6 +113,12 @@ class _NomDB:
             obj.id = self._next_id
             self._next_id += 1
             self.nominees.append(obj)
+        elif isinstance(obj, AuditLog):
+            obj.id = len(self.audit_logs) + 1
+            self.audit_logs.append(obj)
+
+    def flush(self) -> None:
+        return None
 
     def commit(self) -> None:
         return None
@@ -145,8 +153,9 @@ def test_claimant_options_and_nominee_user_role_validation():
             for o in opts:
                 assert set(o.keys()) == {"id", "full_name", "email"}
 
-            # 3. Search by name or email works (and CLAIMS_OFFICER staff can use it too)
-            by_name = c.get("/api/nominees/claimant-options?search=priya", headers=hdr("u-off")).json()
+            # 3. Search by name or email works for ADMIN; CLAIMS_OFFICER is blocked (403)
+            assert c.get("/api/nominees/claimant-options?search=priya", headers=hdr("u-off")).status_code == 403
+            by_name = c.get("/api/nominees/claimant-options?search=priya", headers=hdr("u-adm")).json()
             assert [o["id"] for o in by_name] == [15]
             by_email = c.get("/api/nominees/claimant-options?search=smith@", headers=hdr("u-adm")).json()
             assert [o["id"] for o in by_email] == [14]

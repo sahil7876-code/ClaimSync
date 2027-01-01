@@ -79,8 +79,8 @@ def test_rule_based_document_classification():
     policy_text = "Life Insurance Policy Schedule\nPolicy Number: POL-2026-1234\nSum Assured: 1000000\nPolicyholder: Rajesh"
     assert classify_document(policy_text).document_type_code == "POLICY_DOCUMENT"
 
-    nominee_text = "Nominee Declaration Form\nPrimary Nominee: Meera\nShare Percentage: 100%\nCancelled Cheque IFSC SBIN0001234"
-    assert classify_document(nominee_text).document_type_code == "NOMINEE_DOCUMENT"
+    bank_proof_text = "Nominee Bank Mandate\nCancelled Cheque\nAccount Holder: Meera\nIFSC SBIN0001234"
+    assert classify_document(bank_proof_text).document_type_code == "BANK_PROOF"
 
     med_text = "Hospital Discharge Summary\nPatient Name: Arjun\nAdmission Date: 01/05/2026\nDiagnosis: Cardiac Evaluation"
     assert classify_document(med_text).document_type_code == "MEDICAL_RECORD"

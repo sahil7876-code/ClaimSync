@@ -19,7 +19,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import main as main_module  # noqa: E402
 from database import get_db  # noqa: E402
-from models import Nominee, Policy, Policyholder, Role, User, utc_now  # noqa: E402
+from models import AuditLog, Nominee, Policy, Policyholder, Role, User, utc_now  # noqa: E402
 from services import firebase_auth  # noqa: E402
 
 
@@ -105,6 +105,7 @@ class LinkDB:
         self.nominees = [
             Nominee(id=200, policy_id=102, user_id=2, full_name="Nom Two", relationship_to_insured="Spouse", share_percentage=Decimal("100.00"), is_primary=True, created_at=now, updated_at=now),
         ]
+        self.audit_logs: list[AuditLog] = []
 
     def query(self, entity: Any) -> LinkQuery:
         if hasattr(entity, "key") and not hasattr(entity, "__table__"):
@@ -120,7 +121,16 @@ class LinkDB:
             Policyholder: self.policyholders,
             Policy: self.policies,
             Nominee: self.nominees,
+            AuditLog: self.audit_logs,
         }[model]
+
+    def add(self, obj: Any) -> None:
+        if isinstance(obj, AuditLog):
+            obj.id = len(self.audit_logs) + 1
+            self.audit_logs.append(obj)
+
+    def flush(self) -> None:
+        return None
 
     def commit(self) -> None:
         return None

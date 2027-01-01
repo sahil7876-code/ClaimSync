@@ -26,6 +26,7 @@ sys.path.insert(0, str(BACKEND_DIR))
 from database import Base, get_db  # noqa: E402
 from main import app  # noqa: E402
 from models import (  # noqa: E402
+    AuditLog,
     Claim,
     ClaimStatusHistory,
     ClaimType,
@@ -38,6 +39,7 @@ from models import (  # noqa: E402
     Policy,
     Policyholder,
     Role,
+    SystemSetting,
     User,
     VerificationResult,
 )
@@ -262,7 +264,9 @@ def _build_fixture_db(tmp_path: Path):
 
     claim_a = Claim(
         id=501, claim_number="CLM-A-001", policy_id=1001, policy=pol_a, policyholder_id=101, policyholder=ph_a,
-        claimant_user_id=10, nominee_id=11, claim_type_id=1, claim_type=ct_death, assigned_officer=None,
+        claimant_user_id=10, nominee_id=11, claim_type_id=1, claim_type=ct_death,
+        assigned_officer_id=2, assigned_officer=u_officer,
+        assigned_verifier_id=3, assigned_verifier=u_verifier,
         incident_date=date(2026, 1, 10), claim_amount=Decimal("200000.00"), status="UNDER_REVIEW",
         priority="NORMAL", completeness_score=Decimal("100.00"), missing_document_count=0,
         has_suspicious_flags=False, submitted_at=now, created_at=now, updated_at=now,
@@ -321,6 +325,8 @@ def _build_fixture_db(tmp_path: Path):
         DocumentAnalysis: [],
         VerificationResult: [vr_a, vr_b],
         ClaimStatusHistory: [h_a, h_b],
+        AuditLog: [],
+        SystemSetting: [],
     }
     return _StubSession(store), {"uid-admin": u_admin, "uid-off": u_officer, "uid-ver": u_verifier, "uid-a": u_a, "uid-b": u_b, "uid-c": u_c}
 
@@ -344,25 +350,31 @@ def test_strict_claimant_data_isolation_across_all_modules(tmp_path: Path):
             c = TestClient(app)
             hdr = lambda tok: {"Authorization": f"Bearer {tok}"}
 
-            # 1. Dashboard summary isolates claims AND OCR stats
+            # 1. Dashboard summary isolates claims AND hides internal OCR stats from claimants
             dash_a = c.get("/api/dashboard/summary", headers=hdr("uid-a"))
             assert dash_a.status_code == 200
             assert dash_a.json()["total_claims"] == 1
-            assert dash_a.json()["ocrAccuracy"] == "95.0%"
-            assert dash_a.json()["ocr_status_breakdown"] == {"COMPLETED": 1}
+            assert dash_a.json()["ocrAccuracy"] is None
+            assert dash_a.json()["ocr_status_breakdown"] == {}
 
             dash_b = c.get("/api/dashboard/summary", headers=hdr("uid-b"))
             assert dash_b.status_code == 200
             assert dash_b.json()["total_claims"] == 1
-            assert dash_b.json()["ocrAccuracy"] == "10.0%"
-            assert dash_b.json()["ocr_status_breakdown"] == {"FAILED": 1}
+            assert dash_b.json()["ocrAccuracy"] is None
+            assert dash_b.json()["ocr_status_breakdown"] == {}
 
-            # Nominee C shares Policy A with A, but has NO access to A's claim -> 0 claims, 0% OCR
+            # Nominee C shares Policy A with A, but has NO access to A's claim -> 0 claims, no OCR stats
             dash_c = c.get("/api/dashboard/summary", headers=hdr("uid-c"))
             assert dash_c.status_code == 200
             assert dash_c.json()["total_claims"] == 0
-            assert dash_c.json()["ocrAccuracy"] == "0.0%"
+            assert dash_c.json()["ocrAccuracy"] is None
             assert dash_c.json()["ocr_status_breakdown"] == {}
+
+            # Staff (ADMIN) still receives full OCR stats on dashboard summary
+            dash_admin = c.get("/api/dashboard/summary", headers=hdr("uid-admin"))
+            assert dash_admin.status_code == 200
+            assert dash_admin.json()["ocrAccuracy"] is not None
+            assert dash_admin.json()["ocr_status_breakdown"] != {}
 
             # 2. Policies isolation
             assert [p["policy_number"] for p in c.get("/api/policies", headers=hdr("uid-a")).json()] == ["POL-A-001"]
@@ -458,9 +470,12 @@ def test_strict_claimant_data_isolation_across_all_modules(tmp_path: Path):
             assert upd.json()["auto_followup_days"] == 10
 
             assert len(c.get("/api/claims", headers=hdr("uid-admin")).json()) == 2
-            assert len(c.get("/api/claims", headers=hdr("uid-off")).json()) == 2
-            assert len(c.get("/api/claims", headers=hdr("uid-ver")).json()) == 2
-            assert len(c.get("/api/documents", headers=hdr("uid-ver")).json()) == 2
+            # Officer & verifier see strictly assigned claim_a (1 claim, NOT claim_b)
+            assert [cl["claim_number"] for cl in c.get("/api/claims", headers=hdr("uid-off")).json()] == ["CLM-A-001"]
+            assert [cl["claim_number"] for cl in c.get("/api/claims", headers=hdr("uid-ver")).json()] == ["CLM-A-001"]
+            assert [d["id"] for d in c.get("/api/documents", headers=hdr("uid-ver")).json()] == [901]
+            assert c.get("/api/documents/902", headers=hdr("uid-off")).status_code == 403
+            assert c.get("/api/documents/902", headers=hdr("uid-ver")).status_code == 403
             assert c.get("/api/dashboard/summary", headers=hdr("uid-admin")).json()["total_claims"] == 2
     finally:
         app.dependency_overrides.clear()

@@ -27,7 +27,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import main as main_module  # noqa: E402
 from database import get_db  # noqa: E402
-from models import Role, User, utc_now  # noqa: E402
+from models import AuditLog, Role, SystemSetting, User, utc_now  # noqa: E402
 from services import firebase_auth  # noqa: E402
 
 
@@ -58,6 +58,8 @@ class FakeAuthSession:
     def __init__(self, seed_roles: bool = True):
         self.roles: list[Role] = []
         self.users: list[User] = []
+        self.audit_logs: list[AuditLog] = []
+        self.settings: list[SystemSetting] = []
         self._next_user_id = 1
         if seed_roles:
             self.roles = [
@@ -65,6 +67,7 @@ class FakeAuthSession:
                 Role(id=2, role_code="CLAIMS_OFFICER", role_name="Claims Officer"),
                 Role(id=3, role_code="VERIFIER", role_name="Verifier"),
                 Role(id=4, role_code="CLAIMANT", role_name="Claimant"),
+                Role(id=5, role_code="SUPER_ADMIN", role_name="Super Admin"),
             ]
 
     def role_by_code(self, code: str) -> Role:
@@ -75,6 +78,10 @@ class FakeAuthSession:
             return FakeQuery(self.roles)
         if model is User:
             return FakeQuery(self.users)
+        if model is AuditLog:
+            return FakeQuery(self.audit_logs)
+        if model is SystemSetting:
+            return FakeQuery(self.settings)
         raise AssertionError(f"Unexpected model query: {model}")
 
     def add(self, obj: Any) -> None:
@@ -85,11 +92,20 @@ class FakeAuthSession:
             if obj.role is None:
                 obj.role = next(r for r in self.roles if r.id == obj.role_id)
             self.users.append(obj)
+        elif isinstance(obj, AuditLog):
+            obj.id = len(self.audit_logs) + 1
+            self.audit_logs.append(obj)
+
+    def flush(self) -> None:
+        return None
 
     def commit(self) -> None:
         return None
 
     def refresh(self, _obj: Any) -> None:
+        return None
+
+    def rollback(self) -> None:
         return None
 
 
@@ -311,8 +327,9 @@ def test_me_returns_404_if_unsynced_and_403_if_inactive(
     [
         ("CLAIMANT", {"claimant": 200, "verifier": 403, "decision": 403, "admin": 403}),
         ("VERIFIER", {"claimant": 403, "verifier": 200, "decision": 403, "admin": 403}),
-        ("CLAIMS_OFFICER", {"claimant": 403, "verifier": 200, "decision": 200, "admin": 403}),
+        ("CLAIMS_OFFICER", {"claimant": 403, "verifier": 200, "decision": 403, "admin": 403}),
         ("ADMIN", {"claimant": 403, "verifier": 200, "decision": 200, "admin": 200}),
+        ("SUPER_ADMIN", {"claimant": 403, "verifier": 200, "decision": 200, "admin": 200}),
     ],
 )
 def test_rbac_matrix_across_canonical_roles(

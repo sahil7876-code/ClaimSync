@@ -369,8 +369,26 @@ def test_policyholder_and_nominee_submission_ownership():
         resolve_claim_submission_ownership(db, u_other, policy_a.id)
     assert exc.value.status_code == 403
 
-    # Staff can submit/create on existing policy
-    pol, resolved_ph_id, _ = resolve_claim_submission_ownership(db, u_officer, policy_b.id)
+    # CLAIMS_OFFICER cannot create claims directly (403); ADMIN can
+    with pytest.raises(HTTPException) as exc:
+        resolve_claim_submission_ownership(db, u_officer, policy_b.id)
+    assert exc.value.status_code == 403
+
+    admin_role = db.query(Role).filter(Role.role_code == "ADMIN").first()
+    u_admin = User(
+        firebase_uid="uid-admin-ow",
+        email="admin-ow@example.com",
+        first_name="Admin",
+        last_name="Ow",
+        full_name="Admin Ow",
+        role_id=admin_role.id,
+        role=admin_role,
+        is_active=True,
+        created_at=utc_now(),
+        updated_at=utc_now(),
+    )
+    db.add(u_admin)
+    pol, resolved_ph_id, _ = resolve_claim_submission_ownership(db, u_admin, policy_b.id)
     assert pol.id == policy_b.id
     assert resolved_ph_id == ph.id
 
@@ -379,6 +397,11 @@ def test_claim_access_authorization():
     db, u_holder, u_nominee, u_other, u_officer, _, _, _, _, claim_a = _build_ownership_fixture()
     ensure_claim_access(db, u_holder, claim_a)
     ensure_claim_access(db, u_nominee, claim_a)
+    # Unassigned officer is rejected (403) until assigned
+    with pytest.raises(HTTPException) as exc_unassigned:
+        ensure_claim_access(db, u_officer, claim_a)
+    assert exc_unassigned.value.status_code == 403
+    claim_a.assigned_officer_id = u_officer.id
     ensure_claim_access(db, u_officer, claim_a)
     with pytest.raises(HTTPException) as exc:
         ensure_claim_access(db, u_other, claim_a)
