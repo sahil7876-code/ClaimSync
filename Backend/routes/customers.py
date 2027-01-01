@@ -7,15 +7,22 @@ matches both the module specification and Policyholders.jsx cleanly.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import Policy, Policyholder, User, utc_now
+from models import Claim, Policy, Policyholder, User, utc_now
 from schemas import PolicyholderCreate, PolicyholderResponse, PolicyholderUpdate
-from services.firebase_auth import STAFF_ROLES, get_current_user, require_staff
-from utils.helpers import generate_holder_code
+from services.audit import record_audit_event
+from services.firebase_auth import (
+    ADMIN_ROLES,
+    ROLE_CLAIMS_OFFICER,
+    ROLE_VERIFIER,
+    get_current_user,
+    require_master_data_writer,
+)
+from utils.helpers import generate_holder_code, get_accessible_claim_ids
 
 router = APIRouter(tags=["Customers / Policyholders"])
 
@@ -32,13 +39,29 @@ def _serialize_policyholder(db: Session, ph: Policyholder) -> PolicyholderRespon
     return resp
 
 
+def _accessible_policyholder_ids(db: Session, current_user: User) -> list[int]:
+    claim_ids = get_accessible_claim_ids(db, current_user)
+    if not claim_ids:
+        return []
+    rows = db.query(Claim.policyholder_id).filter(Claim.id.in_(claim_ids)).all()
+    return sorted({r[0] for r in rows})
+
+
 def _list_impl(
     search: str | None,
     current_user: User,
     db: Session,
 ) -> list[PolicyholderResponse]:
     query = db.query(Policyholder)
-    if current_user.role_code not in STAFF_ROLES:
+    role = current_user.role_code
+    if role in ADMIN_ROLES:
+        pass
+    elif role in (ROLE_CLAIMS_OFFICER, ROLE_VERIFIER):
+        ph_ids = _accessible_policyholder_ids(db, current_user)
+        if not ph_ids:
+            return []
+        query = query.filter(Policyholder.id.in_(ph_ids))
+    else:
         query = query.filter(Policyholder.user_id == current_user.id)
     if search and search.strip():
         pattern = f"%{search.strip()}%"
@@ -91,7 +114,8 @@ def get_my_policyholder_profile(
 )
 def create_customer(
     payload: PolicyholderCreate,
-    _staff: User = Depends(require_staff),
+    request: Request,
+    current_admin: User = Depends(require_master_data_writer),
     db: Session = Depends(get_db),
 ) -> PolicyholderResponse:
     if payload.user_id is not None:
@@ -122,6 +146,16 @@ def create_customer(
         updated_at=now,
     )
     db.add(ph)
+    db.flush()
+    record_audit_event(
+        db,
+        event_type="POLICYHOLDER_CREATED",
+        target_type="policyholder",
+        target_id=ph.id,
+        actor=current_admin,
+        metadata={"holder_code": ph.holder_code, "user_id": ph.user_id, "kyc_status": ph.kyc_status},
+        request=request,
+    )
     db.commit()
     db.refresh(ph)
     return _serialize_policyholder(db, ph)
@@ -136,7 +170,12 @@ def get_customer(
     ph = db.query(Policyholder).filter(Policyholder.id == policyholder_id).first()
     if ph is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Policyholder not found.")
-    if current_user.role_code not in STAFF_ROLES and ph.user_id != current_user.id:
+    if current_user.role_code in ADMIN_ROLES:
+        pass
+    elif current_user.role_code in (ROLE_CLAIMS_OFFICER, ROLE_VERIFIER):
+        if ph.id not in _accessible_policyholder_ids(db, current_user):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+    elif ph.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
     return _serialize_policyholder(db, ph)
 
@@ -145,7 +184,8 @@ def get_customer(
 def update_customer(
     policyholder_id: int,
     payload: PolicyholderUpdate,
-    _staff: User = Depends(require_staff),
+    request: Request,
+    current_admin: User = Depends(require_master_data_writer),
     db: Session = Depends(get_db),
 ) -> PolicyholderResponse:
     ph = db.query(Policyholder).filter(Policyholder.id == policyholder_id).first()
@@ -171,6 +211,15 @@ def update_customer(
     for key, value in updates.items():
         setattr(ph, key, value)
     ph.updated_at = utc_now()
+    record_audit_event(
+        db,
+        event_type="POLICYHOLDER_UPDATED",
+        target_type="policyholder",
+        target_id=ph.id,
+        actor=current_admin,
+        metadata={"updated_fields": sorted(updates.keys())},
+        request=request,
+    )
     db.commit()
     db.refresh(ph)
     return _serialize_policyholder(db, ph)

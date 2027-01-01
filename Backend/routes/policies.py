@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
+from collections import defaultdict, deque
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
@@ -15,18 +18,52 @@ from schemas import (
     PolicyCreate,
     PolicyLinkRequest,
     PolicyLinkResponse,
+    PolicyLookupResponse,
     PolicyResponse,
     PolicyUpdate,
 )
+from services.audit import record_audit_event
 from services.firebase_auth import (
+    ADMIN_ROLES,
     STAFF_ROLES,
     get_current_user,
     require_claimant,
-    require_staff,
+    require_master_data_writer,
 )
 from utils.helpers import ensure_policy_access, get_accessible_policy_ids
+from utils.pii import mask_person_name, mask_phone_number
 
 router = APIRouter(prefix="/api/policies", tags=["Policies"])
+
+_POLICY_NUMBER_LOOKUP_RE = re.compile(r"^[A-Za-z0-9\-_/\.]{3,64}$")
+# In-memory sliding-window rate limiter per authenticated claimant (single-process).
+# For multi-worker deployments, enforce an equivalent limit via Redis or API gateway.
+_LOOKUP_RATE_LIMIT = 15
+_LOOKUP_RATE_WINDOW_SECONDS = 60.0
+_lookup_hits: dict[int, deque[float]] = defaultdict(deque)
+_lookup_lock = threading.Lock()
+
+
+def reset_policy_lookup_rate_limit() -> None:
+    """Clear in-memory policy lookup rate-limit counters (intended for tests)."""
+    with _lookup_lock:
+        _lookup_hits.clear()
+
+
+def _enforce_policy_lookup_rate_limit(user_id: int) -> None:
+    now = time.monotonic()
+    cutoff = now - _LOOKUP_RATE_WINDOW_SECONDS
+    with _lookup_lock:
+        bucket = _lookup_hits[user_id]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= _LOOKUP_RATE_LIMIT:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many policy lookup attempts. Please wait a minute and try again.",
+                headers={"Retry-After": str(int(_LOOKUP_RATE_WINDOW_SECONDS))},
+            )
+        bucket.append(now)
 
 
 def _resolve_user_relationship(
@@ -90,7 +127,7 @@ def list_policies(
     db: Session = Depends(get_db),
 ) -> list[PolicyResponse]:
     query = db.query(Policy).options(joinedload(Policy.policyholder))
-    if current_user.role_code not in STAFF_ROLES:
+    if current_user.role_code not in ADMIN_ROLES:
         allowed_ids = get_accessible_policy_ids(db, current_user)
         if not allowed_ids:
             return []
@@ -112,6 +149,7 @@ def list_policies(
 @router.post("/link", response_model=PolicyLinkResponse)
 def link_existing_policy(
     payload: PolicyLinkRequest,
+    request: Request,
     current_user: User = Depends(require_claimant),
     db: Session = Depends(get_db),
 ) -> PolicyLinkResponse:
@@ -240,6 +278,15 @@ def link_existing_policy(
 
         target_nominee.user_id = current_user.id
         target_nominee.updated_at = utc_now()
+        record_audit_event(
+            db,
+            event_type="POLICY_LINKED_NOMINEE",
+            target_type="policy",
+            target_id=policy.id,
+            actor=current_user,
+            metadata={"policy_number": policy.policy_number, "nominee_id": target_nominee.id},
+            request=request,
+        )
         db.commit()
         db.refresh(target_nominee)
         db.refresh(policy)
@@ -296,6 +343,15 @@ def link_existing_policy(
 
     policyholder.user_id = current_user.id
     policyholder.updated_at = utc_now()
+    record_audit_event(
+        db,
+        event_type="POLICY_LINKED_POLICYHOLDER",
+        target_type="policy",
+        target_id=policy.id,
+        actor=current_user,
+        metadata={"policy_number": policy.policy_number, "policyholder_id": policyholder.id},
+        request=request,
+    )
     db.commit()
     db.refresh(policy)
     policy.policyholder = policyholder
@@ -313,7 +369,8 @@ def link_existing_policy(
 @router.post("", response_model=PolicyResponse, status_code=status.HTTP_201_CREATED)
 def create_policy(
     payload: PolicyCreate,
-    _staff: User = Depends(require_staff),
+    request: Request,
+    current_admin: User = Depends(require_master_data_writer),
     db: Session = Depends(get_db),
 ) -> PolicyResponse:
     ph = db.query(Policyholder).filter(Policyholder.id == payload.policyholder_id).first()
@@ -346,10 +403,71 @@ def create_policy(
         updated_at=now,
     )
     db.add(policy)
+    db.flush()
+    record_audit_event(
+        db,
+        event_type="POLICY_CREATED",
+        target_type="policy",
+        target_id=policy.id,
+        actor=current_admin,
+        metadata={"policy_number": policy.policy_number, "policyholder_id": policy.policyholder_id, "status": policy.status},
+        request=request,
+    )
     db.commit()
     db.refresh(policy)
     policy.policyholder = ph
     return _serialize_policy(policy)
+
+
+@router.get("/lookup", response_model=PolicyLookupResponse)
+def lookup_policy_for_linking(
+    policy_number: str = Query(..., min_length=1, max_length=100),
+    current_user: User = Depends(require_claimant),
+    db: Session = Depends(get_db),
+) -> PolicyLookupResponse:
+    """
+    Authenticated CLAIMANT-only policy preview for the Register / Link Existing Policy form.
+
+    Returns ONLY non-sensitive metadata (plan name, type, status, masked policyholder name,
+    and masked last-4 phone). Never exposes full DOB, full mobile, email, address, policy
+    values, or whether the policyholder already has a ClaimSync account.
+    """
+    _enforce_policy_lookup_rate_limit(current_user.id)
+
+    cleaned_number = policy_number.strip()
+    if not _POLICY_NUMBER_LOOKUP_RE.fullmatch(cleaned_number):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enter a valid policy number (3 to 64 characters).",
+        )
+
+    generic_not_found = HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="No eligible policy was found for the provided policy number.",
+    )
+
+    policy = (
+        db.query(Policy)
+        .options(joinedload(Policy.policyholder))
+        .filter(func.lower(Policy.policy_number) == cleaned_number.lower())
+        .first()
+    )
+    if policy is None or policy.policyholder is None:
+        raise generic_not_found
+
+    # Match link endpoint fail-closed rule without disclosing why a policy is ineligible
+    if policy.policyholder.date_of_birth is None or not policy.policyholder.phone:
+        raise generic_not_found
+
+    return PolicyLookupResponse(
+        found=True,
+        policy_number=policy.policy_number,
+        plan_name=policy.plan_name,
+        policy_type=policy.policy_type,
+        status=policy.status,
+        policyholder_name_masked=mask_person_name(policy.policyholder.full_name),
+        phone_masked=mask_phone_number(policy.policyholder.phone),
+    )
 
 
 @router.get("/{policy_identifier}", response_model=PolicyResponse)
@@ -379,7 +497,8 @@ def get_policy(
 def update_policy(
     policy_id: int,
     payload: PolicyUpdate,
-    _staff: User = Depends(require_staff),
+    request: Request,
+    current_admin: User = Depends(require_master_data_writer),
     db: Session = Depends(get_db),
 ) -> PolicyResponse:
     policy = (
@@ -391,9 +510,19 @@ def update_policy(
     if policy is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Policy not found.")
 
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    for key, value in updates.items():
         setattr(policy, key, value)
     policy.updated_at = utc_now()
+    record_audit_event(
+        db,
+        event_type="POLICY_UPDATED",
+        target_type="policy",
+        target_id=policy.id,
+        actor=current_admin,
+        metadata={"policy_number": policy.policy_number, "updated_fields": sorted(updates.keys())},
+        request=request,
+    )
     db.commit()
     db.refresh(policy)
     return _serialize_policy(policy)

@@ -15,6 +15,7 @@ IMPORTANT:
 from __future__ import annotations
 
 import os
+import re
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -34,12 +35,14 @@ from models import (
     OcrResult,
     Policy,
     Policyholder,
+    User,
     VerificationResult,
     utc_now,
 )
 from services.classification import classify_document
 from services.extraction import extract_fields_from_text, normalize_date_str, to_field_dict
 from utils.helpers import compute_claim_completeness
+from utils.pii import mask_aadhaar_numbers
 
 
 def _to_dec(val: float | Decimal | None) -> Decimal | None:
@@ -63,6 +66,24 @@ def _parse_iso_date(value: str | None) -> date | None:
         return datetime.strptime(norm, "%Y-%m-%d").date()
     except ValueError:
         return None
+
+
+def _get_ocr_low_confidence_threshold(db: Session | None = None) -> float:
+    """Read OCR low-confidence threshold from system_settings if available, else env."""
+    if db is not None:
+        try:
+            from models import SystemSetting
+
+            row = (
+                db.query(SystemSetting)
+                .filter(SystemSetting.key == "ocr_confidence_threshold")
+                .first()
+            )
+            if row is not None and row.value is not None:
+                return float(row.value)
+        except Exception:
+            pass
+    return float(os.getenv("OCR_LOW_CONFIDENCE_THRESHOLD", "60"))
 
 
 def analyze_document_and_extract_fields(
@@ -165,7 +186,7 @@ def analyze_document_and_extract_fields(
         suspicious_flags.append("NEAR_DUPLICATE_TEXT")
     if ocr_result is not None and ocr_result.ocr_status == "UNREADABLE":
         suspicious_flags.append("OCR_UNREADABLE")
-    low_ocr_thresh = float(os.getenv("OCR_LOW_CONFIDENCE_THRESHOLD", "60"))
+    low_ocr_thresh = _get_ocr_low_confidence_threshold(db)
     if ocr_conf is not None and float(ocr_conf) < low_ocr_thresh:
         suspicious_flags.append("LOW_OCR_CONFIDENCE")
     if (
@@ -237,6 +258,265 @@ def analyze_document_and_extract_fields(
     return analysis, to_field_dict(extracted_items)
 
 
+_CLAIM_MATCH_WEIGHTS: dict[str, float] = {
+    "policy_number": 40.0,
+    "policyholder_name": 35.0,
+    "claimant_name": 10.0,
+    "nominee_name": 10.0,
+    "relationship": 5.0,
+}
+
+
+def _normalize_identity_text(value: str | None) -> str:
+    if not value:
+        return ""
+    cleaned = re.sub(r"[.,'’\-_/:]+", " ", str(value).lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _normalize_policy_number(value: str | None) -> str:
+    if not value:
+        return ""
+    return re.sub(r"[\s\-_/]+", "", str(value).upper()).strip()
+
+
+def _identity_name_score(expected: str | None, actual: str | None) -> float | None:
+    """
+    Conservative name similarity blending token_sort_ratio (60%) and token_set_ratio (40%)
+    after case/whitespace/punctuation normalization. Substantially different names score low.
+    """
+    norm_exp = _normalize_identity_text(expected)
+    norm_act = _normalize_identity_text(actual)
+    if not norm_exp or not norm_act:
+        return None
+    if norm_exp == norm_act:
+        return 100.0
+    sort_r = float(fuzz.token_sort_ratio(norm_exp, norm_act))
+    set_r = float(fuzz.token_set_ratio(norm_exp, norm_act))
+    return round(0.60 * sort_r + 0.40 * set_r, 2)
+
+
+def compute_claim_match(
+    extracted: dict[str, Any] | None,
+    *,
+    policy_number: str | None = None,
+    policyholder_name: str | None = None,
+    claimant_name: str | None = None,
+    nominee_name: str | None = None,
+    nominee_relationship: str | None = None,
+    name_threshold: float | None = None,
+) -> dict[str, Any]:
+    """
+    Deterministic, explainable document-to-claim identity match score (0-100).
+
+    Strictly independent of OCR confidence and ML classification confidence.
+    Missing extracted or database values never earn matching points.
+    Critical mismatches (policy_number, policyholder_name) strongly cap the score
+    so non-critical fields or high OCR confidence can never mask a wrong document.
+    """
+    if name_threshold is None:
+        name_threshold = float(os.getenv("NAME_MATCH_THRESHOLD", "80"))
+    data = extracted or {}
+
+    matched_fields: list[str] = []
+    mismatched_fields: list[str] = []
+    missing_fields: list[str] = []
+    match_reasons: list[str] = []
+    earned = 0.0
+
+    # 1. Policy Number (critical, weight 40)
+    ext_pol = data.get("policy_number")
+    if not ext_pol or not policy_number:
+        missing_fields.append("policy_number")
+        if not ext_pol:
+            match_reasons.append("Policy number could not be extracted from the uploaded document.")
+        else:
+            match_reasons.append("Selected claim has no policy number available for comparison.")
+    else:
+        if _normalize_policy_number(ext_pol) == _normalize_policy_number(policy_number):
+            matched_fields.append("policy_number")
+            earned += _CLAIM_MATCH_WEIGHTS["policy_number"]
+            match_reasons.append(
+                f"Policy number matched ('{policy_number}')."
+            )
+        else:
+            mismatched_fields.append("policy_number")
+            match_reasons.append(
+                f"Policy number mismatch: document has '{ext_pol}', selected claim policy is '{policy_number}'."
+            )
+
+    # 2. Policyholder Name (critical, weight 35)
+    ext_holder = data.get("policyholder_name") or data.get("deceased_name")
+    if not ext_holder or not policyholder_name:
+        missing_fields.append("policyholder_name")
+        if not ext_holder:
+            match_reasons.append("Policyholder / deceased name could not be extracted from the document.")
+        else:
+            match_reasons.append("Selected claim has no policyholder name available for comparison.")
+    else:
+        sim = _identity_name_score(policyholder_name, ext_holder) or 0.0
+        if sim >= max(80.0, name_threshold):
+            matched_fields.append("policyholder_name")
+            earned += _CLAIM_MATCH_WEIGHTS["policyholder_name"] if sim >= 85.0 else _CLAIM_MATCH_WEIGHTS["policyholder_name"] * 0.7
+            match_reasons.append(
+                f"Policyholder name matched ('{policyholder_name}', similarity {sim:.0f}%)."
+            )
+        else:
+            mismatched_fields.append("policyholder_name")
+            match_reasons.append(
+                f"Policyholder name mismatch: document has '{ext_holder}', selected claim policyholder is '{policyholder_name}' (similarity {sim:.0f}%)."
+            )
+
+    # 3. Claimant Name (weight 10)
+    ext_claimant = data.get("claimant_name")
+    expected_claimant = claimant_name or nominee_name
+    if not ext_claimant or not expected_claimant:
+        missing_fields.append("claimant_name")
+        if not ext_claimant:
+            match_reasons.append("Claimant name was not extracted from the document.")
+        else:
+            match_reasons.append("Selected claim has no registered claimant name available for comparison.")
+    else:
+        sim = _identity_name_score(expected_claimant, ext_claimant) or 0.0
+        if sim >= max(80.0, name_threshold):
+            matched_fields.append("claimant_name")
+            earned += _CLAIM_MATCH_WEIGHTS["claimant_name"]
+            match_reasons.append(
+                f"Claimant name matched ('{expected_claimant}', similarity {sim:.0f}%)."
+            )
+        else:
+            mismatched_fields.append("claimant_name")
+            match_reasons.append(
+                f"Claimant name mismatch: document has '{ext_claimant}', selected claim claimant is '{expected_claimant}' (similarity {sim:.0f}%)."
+            )
+
+    # 4. Registered Nominee Name (weight 10)
+    ext_nominee = data.get("nominee_name")
+    if not ext_nominee or not nominee_name:
+        missing_fields.append("nominee_name")
+        if not ext_nominee:
+            match_reasons.append("Nominee name was not extracted from the document.")
+        else:
+            match_reasons.append("Selected claim has no registered nominee record available for comparison.")
+    else:
+        sim = _identity_name_score(nominee_name, ext_nominee) or 0.0
+        if sim >= max(80.0, name_threshold):
+            matched_fields.append("nominee_name")
+            earned += _CLAIM_MATCH_WEIGHTS["nominee_name"]
+            match_reasons.append(
+                f"Nominee name matched ('{nominee_name}', similarity {sim:.0f}%)."
+            )
+        else:
+            mismatched_fields.append("nominee_name")
+            match_reasons.append(
+                f"Nominee name mismatch: document has '{ext_nominee}', registered nominee is '{nominee_name}' (similarity {sim:.0f}%)."
+            )
+
+    # 5. Relationship with Policyholder / Insured (weight 5)
+    ext_rel = data.get("relationship")
+    if not ext_rel or not nominee_relationship:
+        missing_fields.append("relationship")
+        if not ext_rel:
+            match_reasons.append("Relationship was not extracted from the document.")
+        else:
+            match_reasons.append("Selected claim has no registered nominee relationship available for comparison.")
+    else:
+        if _normalize_identity_text(ext_rel) == _normalize_identity_text(nominee_relationship):
+            matched_fields.append("relationship")
+            earned += _CLAIM_MATCH_WEIGHTS["relationship"]
+            match_reasons.append(f"Relationship matched ('{nominee_relationship}').")
+        else:
+            mismatched_fields.append("relationship")
+            match_reasons.append(
+                f"Relationship mismatch: document has '{ext_rel}', registered nominee relationship is '{nominee_relationship}'."
+            )
+
+    total_weight = sum(_CLAIM_MATCH_WEIGHTS.values())
+    score = round(max(0.0, min(100.0, (earned / total_weight) * 100.0)), 2)
+
+    pol_mismatch = "policy_number" in mismatched_fields
+    holder_mismatch = "policyholder_name" in mismatched_fields
+    if pol_mismatch and holder_mismatch:
+        score = min(score, 5.0)
+    elif holder_mismatch:
+        score = min(score, 8.0)
+    elif pol_mismatch:
+        score = min(score, 25.0)
+
+    warning: str | None = None
+    if pol_mismatch or holder_mismatch:
+        match_status = "MISMATCH"
+        warning = "DOCUMENT-TO-CLAIM MISMATCH"
+    elif not matched_fields and not mismatched_fields:
+        match_status = "UNVERIFIED"
+    elif mismatched_fields:
+        match_status = "PARTIAL_MATCH" if ("policy_number" in matched_fields or "policyholder_name" in matched_fields) else "MISMATCH"
+        if match_status == "MISMATCH":
+            warning = "DOCUMENT-TO-CLAIM MISMATCH"
+    elif "policy_number" in matched_fields and "policyholder_name" in matched_fields:
+        match_status = "MATCH"
+    else:
+        match_status = "PARTIAL_MATCH"
+
+    return {
+        "claim_match_score": round(score, 2),
+        "match_status": match_status,
+        "warning": warning,
+        "matched_fields": matched_fields,
+        "mismatched_fields": mismatched_fields,
+        "missing_fields": missing_fields,
+        "match_reasons": match_reasons,
+        "human_review_required": True,
+    }
+
+
+def compute_claim_match_for_document(
+    db: Session,
+    doc: Document,
+    *,
+    claim: Claim | None = None,
+    extracted_map: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Load associated claim records and compute Claim Match Score without mutating DB."""
+    if claim is None:
+        claim = db.query(Claim).filter(Claim.id == doc.claim_id).first()
+    if claim is None:
+        return compute_claim_match({})
+
+    if extracted_map is None:
+        latest_ocr = (
+            db.query(OcrResult)
+            .filter(OcrResult.document_id == doc.id, OcrResult.is_latest.is_(True))
+            .first()
+        )
+        extracted_map = {}
+        if latest_ocr is not None:
+            for f in db.query(ExtractedField).filter(ExtractedField.ocr_result_id == latest_ocr.id).all():
+                if f.field_value and not f.is_missing:
+                    extracted_map[f.field_name] = f.normalized_value or f.field_value
+
+    policy = db.query(Policy).filter(Policy.id == claim.policy_id).first()
+    policyholder = db.query(Policyholder).filter(Policyholder.id == claim.policyholder_id).first()
+    nominee = (
+        db.query(Nominee).filter(Nominee.id == claim.nominee_id).first()
+        if claim.nominee_id is not None
+        else None
+    )
+    claimant_user = (
+        db.query(User).filter(User.id == claim.claimant_user_id).first()
+        if claim.claimant_user_id is not None
+        else None
+    )
+    return compute_claim_match(
+        extracted_map,
+        policy_number=policy.policy_number if policy else None,
+        policyholder_name=policyholder.full_name if policyholder else None,
+        claimant_name=claimant_user.full_name if claimant_user else None,
+        nominee_name=nominee.full_name if nominee else None,
+        nominee_relationship=nominee.relationship_to_insured if nominee else None,
+    )
+
+
 def _compute_verification_confidence(
     ocr_conf: Decimal | None,
     cls_conf: Decimal | None,
@@ -263,12 +543,14 @@ def run_claim_verification(
     *,
     triggered_by_user_id: int | None = None,
     triggered_by_role: str | None = None,
+    preserve_reviewed: bool = True,
 ) -> dict[str, Any]:
     """
     Execute all rule-based verification checks for a claim (decision-support only).
 
-    Replaces previous VerificationResult rows for the claim and logs an AI-note
-    entry in claim_status_history without changing claim status to a final decision.
+    Preserves prior human-reviewed VerificationResult rows by default so automated
+    re-runs never silently wipe verifier sign-offs. Logs an AI-note entry in
+    claim_status_history without changing claim status to a final decision.
     """
     name_threshold = float(os.getenv("NAME_MATCH_THRESHOLD", "80"))
     policy = db.query(Policy).filter(Policy.id == claim.policy_id).first()
@@ -278,11 +560,19 @@ def run_claim_verification(
         if claim.nominee_id is not None
         else None
     )
+    claimant_user = (
+        db.query(User).filter(User.id == claim.claimant_user_id).first()
+        if claim.claimant_user_id is not None
+        else None
+    )
 
     docs = db.query(Document).filter(Document.claim_id == claim.id).all()
 
-    # Clear prior automated checks for clean re-run
-    db.query(VerificationResult).filter(VerificationResult.claim_id == claim.id).delete()
+    # Clear only unreviewed automated checks when preserve_reviewed=True
+    del_query = db.query(VerificationResult).filter(VerificationResult.claim_id == claim.id)
+    if preserve_reviewed:
+        del_query = del_query.filter(VerificationResult.is_human_reviewed.is_(False))
+    del_query.delete()
     db.flush()
 
     now = utc_now()
@@ -396,6 +686,62 @@ def run_claim_verification(
         analysis, extracted = analyze_document_and_extract_fields(db, doc, latest_ocr)
         ocr_conf = latest_ocr.ocr_confidence if latest_ocr else None
         cls_conf = analysis.classification_confidence
+
+        # Independent deterministic Document-to-Claim Identity Match Score
+        cm = compute_claim_match(
+            extracted,
+            policy_number=policy.policy_number if policy else None,
+            policyholder_name=policyholder.full_name if policyholder else None,
+            claimant_name=claimant_user.full_name if claimant_user else None,
+            nominee_name=nominee.full_name if nominee else None,
+            nominee_relationship=nominee.relationship_to_insured if nominee else None,
+            name_threshold=name_threshold,
+        )
+        cm_status_db = (
+            "MISMATCH"
+            if cm["match_status"] == "MISMATCH"
+            else ("MATCH" if cm["match_status"] == "MATCH" else ("PARTIAL_MATCH" if cm["match_status"] == "PARTIAL_MATCH" else "NEEDS_REVIEW"))
+        )
+        cm_severity = (
+            "CRITICAL"
+            if cm["match_status"] == "MISMATCH"
+            else ("INFO" if cm["match_status"] == "MATCH" else "WARNING")
+        )
+        if cm_status_db == "MISMATCH":
+            any_suspicious = True
+        exp_parts = []
+        if policy is not None:
+            exp_parts.append(f"Policy: {policy.policy_number}")
+        if policyholder is not None:
+            exp_parts.append(f"Policyholder: {policyholder.full_name}")
+        ext_parts = []
+        if extracted.get("policy_number"):
+            ext_parts.append(f"Policy: {extracted['policy_number']}")
+        if extracted.get("policyholder_name") or extracted.get("deceased_name"):
+            ext_parts.append(
+                f"Policyholder: {extracted.get('policyholder_name') or extracted.get('deceased_name')}"
+            )
+        cm_expl_prefix = f"{cm['warning']}: " if cm.get("warning") else ""
+        cm_expl = mask_aadhaar_numbers(cm_expl_prefix + " ".join(cm["match_reasons"]))
+        checks.append(
+            VerificationResult(
+                claim_id=claim.id,
+                document_id=doc.id,
+                check_category="claim_match",
+                check_name=f"Document-to-Claim Identity Match ({doc.original_filename})",
+                expected_value="; ".join(exp_parts) or None,
+                extracted_value=mask_aadhaar_numbers("; ".join(ext_parts)) or "Not extracted",
+                ocr_confidence=ocr_conf,
+                classification_confidence=cls_conf,
+                similarity_score=_to_dec(cm["claim_match_score"]),
+                verification_confidence=_to_dec(cm["claim_match_score"]),
+                verification_status=cm_status_db,
+                severity=cm_severity,
+                explanation=cm_expl,
+                is_human_reviewed=False,
+                checked_at=now,
+            )
+        )
 
         if doc.is_duplicate or analysis.is_near_duplicate:
             add_check(
